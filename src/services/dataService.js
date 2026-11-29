@@ -1,12 +1,12 @@
-import { supabase } from '../lib/supabase';
+import { api, ApiError, setToken } from '../lib/api';
 import { DEFAULT_PROFILE_TYPE } from '../constants/customerProfiles';
 import { safeSetItem } from '../lib/storage';
 
-// El correo del Super Admin maestro se lee de una variable de entorno para no
-// dejar datos personales en el código fuente. Definir VITE_MASTER_ADMIN en el
-// `.env` local y en Vercel. Si no está configurada, no hay admin maestro y el
-// acceso privilegiado falla de forma segura en vez de dejar el dato en el repo.
-const MASTER_ADMIN_EMAIL = (import.meta.env.VITE_MASTER_ADMIN || '').trim().toLowerCase();
+// ─── Capa de datos de Connexo Ventas ─────────────────────────────────────────
+// Antes hablaba directo con Supabase. Ahora llama al backend propio (NestJS),
+// que es quien calcula comisiones, métricas y avisos y guarda las claves
+// hasheadas. La interfaz pública (`dataService.*`) no cambia y se conservan los
+// respaldos en localStorage para cuando no hay conexión.
 
 export const PLANS = {
   PRO:   { id: 'PRO',   price: 97.00,  label: 'Plan PRO' },
@@ -14,11 +14,6 @@ export const PLANS = {
   CONNECTA: { id: 'CONNECTA', price: 0.00, label: 'Plan Connecta' }
 };
 
-// Columnas para los LISTADOS de perfiles (equipo / todos).
-// Se excluye `avatar_url` a propósito: una foto en base64 pesa decenas de KB
-// (y las viejas, megabytes) y ningún listado la usa, así que traerla multiplica
-// el peso de cada carga. Para el perfil individual sí se pide con select('*').
-// `password` tampoco se expone en listados (getTeam ya lo descartaba).
 // ─── Utilidades de rendimiento para el historial ────────────────────────────
 // Con el escenario completo son ~1.400 ventas, y estas dos operaciones corrían
 // en CADA carga con coste cuadrático. Era la razón de que la app se sintiera
@@ -46,22 +41,6 @@ function fusionarPorId(base, extra) {
     }
   }
   return base;
-}
-
-const PROFILE_LIST_COLUMNS =
-  'id, created_at, full_name, email, role, tier, tier_start_date, is_certified, ' +
-  'wallet_balance, parent_id, sede_asignada, badges';
-
-// Columnas añadidas por `supabase/migrations/20261118000000_ruc_terminos_pagos.sql`.
-// ⚠️ NO van en PROFILE_LIST_COLUMNS: si la migración aún no se ejecutó, pedirlas
-// en el listado haría fallar TODA la lista de equipo. Se consultan aparte
-// (`getCompliance`) y degradan en silencio.
-const COMPLIANCE_COLUMNS = 'id, ruc, terms_accepted_at, terms_version';
-
-/** ¿El error de Supabase se debe a que falta una tabla/columna (migración sin ejecutar)? */
-export function esErrorDeEsquema(err) {
-  const txt = `${err?.code || ''} ${err?.message || ''}`.toLowerCase();
-  return /42703|42p01|pgrst204|pgrst205|schema cache|does not exist|could not find/.test(txt);
 }
 
 // Cuentas de prueba que crea `seedCompleteScenario`. ⚠️ Los correos deben ser
@@ -95,7 +74,8 @@ export const TIERS = {
 
 let _currentUser = null;
 
-// Cache simple de métricas (30 segundos TTL) para no spamear Supabase
+// Cache simple de métricas (30 segundos TTL) para no repetir la consulta.
+// El cálculo (calcMetrics) ahora lo hace el servidor.
 const _metricsCache = new Map();
 
 async function calcMetrics(user) {
@@ -104,286 +84,52 @@ async function calcMetrics(user) {
   const cached = _metricsCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 30_000) return cached.data;
 
-  const cache = (data) => {
-    // NUEVA REGLA: Mapeo dinámico de umbral de ventas anuales del mes según nivel
-    let goal = 8; // Default base
-    const lvl = (data.level || '').toUpperCase();
-
-    if (lvl.includes('ULTRA')) {
-      goal = 13;
-    } else if (lvl.includes('DISTRIBUIDOR 1')) {
-      goal = 25;
-    } else if (lvl.includes('DISTRIBUIDOR 2')) {
-      goal = 50;
-    } else if (lvl.includes('DISTRIBUIDOR 3')) {
-      goal = 75;
-    } else if (lvl.includes('PRO')) {
-      goal = 8;
-    }
-
-    if (data.level !== 'BLOQUEADO') {
-      data.annualSalesGoal = goal;
-      // Evaluar dinámicamente el desbloqueo según la meta asignada
-      data.baseUnlocked = (data.annualSalesCount || 0) >= goal;
-    }
-
+  try {
+    const data = await api.get(`/profiles/${uid}/metrics`);
     _metricsCache.set(cacheKey, { data, ts: Date.now() });
     return data;
+  } catch (err) {
+    console.warn('⚠️ No se pudieron calcular las métricas:', err.message);
+    return user.is_certified
+      ? { rate: 0, base: 0, level: '—', annualSalesCount: 0, baseUnlocked: false }
+      : { rate: 0, base: 0, level: 'BLOQUEADO', annualSalesCount: 0, baseUnlocked: false };
+  }
+}
+
+/** Precio y etiqueta de plan, solo para el respaldo sin conexión de registerSale. */
+function planOffline(planKey, isMonthly) {
+  const prices = { PRO: [9, 97], ULTRA: [17, 197], CONNECTA: [0, 0] };
+  const [mensual, anual] = prices[planKey] || [0, 0];
+  return {
+    basePrice: isMonthly ? mensual : anual,
+    planType: planKey === 'CONNECTA' ? 'CONNECTA 7 DIAS' : `${planKey} ${isMonthly ? 'MENSUAL' : 'ANUAL'}`,
   };
-
-  if (!user.is_certified) return cache({ rate: 0, base: 0, level: 'BLOQUEADO', annualSalesCount: 0, baseUnlocked: false });
-
-  // Fecha de inicio del conteo del NIVEL: el mes calendario en curso.
-  // El conteo se REINICIA el día 1 de cada mes. Si el admin asignó categoría
-  // dentro de este mismo mes, se cuenta desde esa fecha (tier_start_date).
-  const startDate = (() => {
-    const hoy = new Date();
-    const inicioMes = new Date(hoy.getFullYear(), hoy.getMonth(), 1);
-    const asignacion = user.tier_start_date ? new Date(user.tier_start_date) : null;
-    return (asignacion && asignacion > inicioMes ? asignacion : inicioMes).toISOString();
-  })();
-
-  // Helper para contar ventas del mes en curso
-  const countSales = (query) => query.gte('created_at', startDate);
-
-  let annualSalesCount = 0;
-
-  // Helper para contar ventas anuales específicamente (SOLO DEL MES ACTUAL)
-  const countAnnualSales = async (ids) => {
-    try {
-      const now = new Date();
-      // Capturar inicio del mes calendario actual
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-      const { count } = await supabase.from('sales')
-          .select('*', { count: 'exact', head: true })
-          .in('seller_id', ids)
-          .ilike('plan_type', '%ANUAL%')
-          .gte('created_at', startOfMonth); // <-- NUEVA REGLA: Al mes
-      return count || 0;
-    } catch (e) {
-      return 0;
-    }
-  };
-
-  // Priorizar nivel manual si existe — pero seguir contando desde tier_start_date
-  // para saber cuándo debe subir al siguiente nivel
-  if (user.tier) {
-    const roleTiers = user.role === ROLES.SELLER ? TIERS.SELLER : TIERS.DISTRIBUTOR;
-    const manualTier = roleTiers.find(t => t.id === user.tier);
-    if (manualTier) {
-      let total = 0;
-      let currentAnnual = 0;
-
-      // Contar ventas desde la asignación para detectar si ya subió de nivel
-      if (user.role === ROLES.SELLER) {
-        try {
-          const { count: salesSinceAssignment } = await countSales(
-            supabase.from('sales').select('*', { count: 'exact', head: true }).eq('seller_id', uid)
-          );
-          total = salesSinceAssignment || 0;
-          currentAnnual = await countAnnualSales([uid]);
-        } catch (e) {
-          console.warn("calcMetrics fallback for manual SELLER:", e.message);
-        }
-        // Si ya superó los umbrales del siguiente nivel, subir automáticamente
-        if (total >= 50) return cache({ rate: 0.09, base: 350, level: 'VENDEDOR ULTRA', salesCount: total, annualSalesCount: currentAnnual, baseUnlocked: currentAnnual >= 13 });
-        if (total >= 31) return cache({ rate: 0.07, base: 250, level: 'VENDEDOR PRO',   salesCount: total, annualSalesCount: currentAnnual, baseUnlocked: currentAnnual >= 8 });
-      } else if (user.role === ROLES.DISTRIBUTOR) {
-         try {
-            const { data: team } = await supabase.from('profiles').select('id').eq('parent_id', uid);
-            const teamIds = [uid, ...(team?.map(t => t.id) || [])];
-            currentAnnual = await countAnnualSales(teamIds);
-         } catch(e) {}
-      }
-      return cache({ rate: manualTier.rate, base: manualTier.base, level: manualTier.label, salesCount: 0, annualSalesCount: currentAnnual });
-    }
-  }
-
-  // ─── VENDEDOR (Auto) ──────────────────────────────────────────────────
-  if (user.role === ROLES.SELLER) {
-    let total = 0;
-    let currentAnnual = 0;
-    try {
-      const { count: mySales } = await countSales(
-        supabase.from('sales').select('*', { count: 'exact', head: true }).eq('seller_id', uid)
-      );
-      total = mySales || 0;
-      currentAnnual = await countAnnualSales([uid]);
-    } catch (e) {
-      console.warn("calcMetrics fallback for SELLER:", e.message);
-    }
-    // cache() recalcula baseUnlocked dinámicamente según el nivel
-    if (total >= 50) return cache({ rate: 0.09, base: 350, level: 'VENDEDOR ULTRA', salesCount: total, annualSalesCount: currentAnnual });
-    return cache({ rate: 0.07, base: 250, level: 'VENDEDOR PRO', salesCount: total, annualSalesCount: currentAnnual });
-  }
-
-  // ─── DISTRIBUIDOR (Auto) ──────────────────────────────────────────────
-  if (user.role === ROLES.DISTRIBUTOR) {
-    let total = 0;
-    let currentAnnual = 0;
-    try {
-      const { data: team } = await supabase.from('profiles').select('id').eq('parent_id', uid);
-      const teamIds = [uid, ...(team?.map(t => t.id) || [])];
-
-      const { count: teamSales } = await countSales(
-        supabase.from('sales').select('*', { count: 'exact', head: true }).in('seller_id', teamIds)
-      );
-      total = teamSales || 0;
-      currentAnnual = await countAnnualSales(teamIds);
-    } catch (e) {
-      console.warn("calcMetrics fallback for DISTRIBUTOR:", e.message);
-    }
-    // cache() recalcula baseUnlocked dinámicamente según el nivel
-    if (total >= 300) return cache({ rate: 0.18, base: 850, level: 'DISTRIBUIDOR 3', salesCount: total, annualSalesCount: currentAnnual });
-    if (total >= 200) return cache({ rate: 0.15, base: 700, level: 'DISTRIBUIDOR 2', salesCount: total, annualSalesCount: currentAnnual });
-    return cache({ rate: 0.12, base: 500, level: 'DISTRIBUIDOR 1', salesCount: total, annualSalesCount: currentAnnual });
-  }
-
-  return cache({ rate: 0, base: 0, level: 'SUPER ADMIN', annualSalesCount: 0, baseUnlocked: true });
 }
 
 export const dataService = {
   async login(rawEmail, rawPassword, selectedRole = null) {
-    // El correo no distingue mayúsculas y los teclados del móvil suelen añadir
-    // un espacio al autocompletar. Sin normalizar, la búsqueda es un `eq` exacto
-    // y una cuenta recién creada "no existe" aunque la clave sea correcta.
-    const email = (rawEmail || '').trim().toLowerCase();
-    const password = (rawPassword || '').trim();
-
-    // 1. Validación del Super Admin principal.
-    // La clave NUNCA se hardcodea: se lee de la variable de entorno
-    // VITE_SUPER_ADMIN_PASSWORD (definida en .env local y en Vercel). Si no está
-    // configurada, `adminInfo.password` es undefined y el acceso falla de forma
-    // segura en vez de dejar una credencial en el código.
-    const hardcodedAdmins = MASTER_ADMIN_EMAIL
-      ? {
-          [MASTER_ADMIN_EMAIL]: {
-            password: import.meta.env.VITE_SUPER_ADMIN_PASSWORD,
-            name: 'Super Admin'
-          }
-        }
-      : {};
-
-    const adminInfo = hardcodedAdmins[email];
-
-    if (adminInfo && adminInfo.password && password === adminInfo.password) {
-      const { data: existingAdmin } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('email', email)
-        .single();
-
-      if (existingAdmin) {
-        _currentUser = {
-          ...existingAdmin,
-          permiso_eliminar_sede: email === MASTER_ADMIN_EMAIL,
-          sede_asignada: 'GLOBAL'
-        };
-        return _currentUser;
-      } else {
-        // Crear el Super Admin si no existe en la base de datos
-        const newAdmin = {
-          full_name: adminInfo.name,
-          email: email,
-          password: password,
-          role: ROLES.SUPER_ADMIN,
-          is_certified: true,
-          wallet_balance: 0,
-          parent_id: null
-        };
-        const { data: insertedAdmin, error } = await supabase
-          .from('profiles')
-          .insert([newAdmin])
-          .select()
-          .single();
-
-        if (error) {
-          console.error("Error creando Admin:", error);
-          throw new Error('Error de Supabase al crear Admin: ' + error.message);
-        }
-        _currentUser = {
-          ...insertedAdmin,
-          permiso_eliminar_sede: email === MASTER_ADMIN_EMAIL,
-          sede_asignada: 'GLOBAL'
-        };
-        return _currentUser;
-      }
-    }
-
-    // 2. Login normal para el resto de usuarios
-    let userData = null;
+    // La normalización y la comparación de la clave las hace el servidor
+    // (las claves ya no viajan a la base en texto plano ni se comparan aquí).
     try {
-      // Se busca SOLO por correo y la clave se compara en JS. Antes el `eq` de
-      // la clave iba en la misma consulta, así que "el correo no existe" y "la
-      // clave no coincide" devolvían lo mismo y acababan en un único mensaje
-      // vago ("credenciales incorrectas") que no dice qué corregir.
-      let { data: rows, error } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('email', email);
-
-      if (error) throw new Error(error.message);
-
-      // Cuentas antiguas guardadas con mayúsculas o espacios: se reintenta sin
-      // distinguir mayúsculas. `ilike` trata "_" como comodín (y hay correos con
-      // guion bajo), así que la igualdad real se confirma después en JS.
-      if (!rows || rows.length === 0) {
-        const { data: alt, error: errAlt } = await supabase
-          .from('profiles')
-          .select('*')
-          .ilike('email', email);
-        if (errAlt) throw new Error(errAlt.message);
-        rows = (alt || []).filter(p => (p.email || '').trim().toLowerCase() === email);
-      }
-
-      if (rows.length === 0) throw new Error('USER_NOT_FOUND');
-
-      const match = rows.find(p => (p.password || '').trim() === password);
-      if (!match) throw new Error('BAD_PASSWORD');
-      userData = match;
+      const { user, token } = await api.post('/auth/login', {
+        email: rawEmail || '',
+        password: rawPassword || '',
+        selectedRole,
+      });
+      setToken(token);
+      _currentUser = user;
+      return _currentUser;
     } catch (err) {
-      if (err.message === 'USER_NOT_FOUND') {
-        throw new Error('No existe ninguna cuenta con ese correo. Revísalo o pide al administrador que la cree.');
+      if (err instanceof ApiError && err.isNetworkError) {
+        throw new Error('No se pudo verificar la cuenta (sin conexión con la base). Revisa tu internet e inténtalo otra vez.');
       }
-      if (err.message === 'BAD_PASSWORD') {
-        throw new Error('La contraseña no coincide. Si la cuenta es nueva, la clave temporal es: connexo123');
-      }
-      // Buscar en caché local (modo offline o usuarios caídos por schema)
-      const cached = localStorage.getItem('connexo_team');
-      if (cached) {
-        const team = JSON.parse(cached);
-        const localMatch = team.find(
-          t => (t.email || '').trim().toLowerCase() === email && (t.password || '').trim() === password
-        );
-        if (localMatch) {
-          userData = localMatch;
-        }
-      }
+      throw new Error(err.message);
     }
-
-    if (!userData) {
-      throw new Error('No se pudo verificar la cuenta (sin conexión con la base). Revisa tu internet e inténtalo otra vez.');
-    }
-
-    // Validar que el rol seleccionado en la UI coincida con el rol real
-    if (selectedRole) {
-      const roleMap = {
-        'VENDEDOR':    'SELLER',
-        'DISTRIBUIDOR': 'DISTRIBUTOR'
-      };
-      const expectedRole = roleMap[selectedRole];
-      if (expectedRole && userData.role !== expectedRole) {
-        throw new Error(`Acceso denegado. Tu cuenta está registrada como ${userData.role === 'SELLER' ? 'Vendedor' : 'Distribuidor'}.`);
-      }
-    }
-
-    _currentUser = userData;
-    return _currentUser;
   },
 
   async logout() {
     _currentUser = null;
+    setToken(null);
   },
 
   async getMetrics(user) {
@@ -391,12 +137,11 @@ export const dataService = {
   },
 
   async getUserBadges(userId) {
-    // Intentar leer de base de datos si existiera, o usar fallback
     try {
-      const { data, error } = await supabase.from('profiles').select('badges').eq('id', userId).single();
-      if (!error && data?.badges) return data.badges;
+      const { badges } = await api.get(`/profiles/${userId}/badges`);
+      if (badges) return badges;
     } catch (e) {
-      // Ignore if column doesn't exist
+      // Sin conexión: se usa la copia local
     }
     const local = localStorage.getItem(`connexo_badges_${userId}`);
     return local ? JSON.parse(local) : [];
@@ -404,191 +149,76 @@ export const dataService = {
 
   async saveUserBadges(userId, badges) {
     try {
-      await supabase.from('profiles').update({ badges }).eq('id', userId);
+      await api.put(`/profiles/${userId}/badges`, { badges });
     } catch (e) {
-      // Ignore if column doesn't exist
+      // Sin conexión: queda la copia local
     }
     safeSetItem(`connexo_badges_${userId}`, JSON.stringify(badges));
   },
 
+  /**
+   * Registra la venta. El servidor calcula la comisión real, actualiza la
+   * billetera del vendedor y el override del distribuidor, y avisa a la red.
+   */
   async registerSale(userId, planKey, customerData, currentRate, isCertified, billingCycle = 'annually', sedeId = null) {
-    const isMonthly = billingCycle === 'monthly';
-    let basePrice = 0;
-    if (planKey === 'PRO') {
-      basePrice = isMonthly ? 9.00 : 97.00;
-    } else if (planKey === 'ULTRA') {
-      basePrice = isMonthly ? 17.00 : 179.00;
-    } else if (planKey === 'CONNECTA') {
-      basePrice = 0.00;
-    }
-
-    // Obtener el perfil fresco de Supabase para calcular la tasa real de forma ultra-segura en el backend
-    let realRate = 0;
     try {
-      const { data: userProfile } = await supabase.from('profiles').select('*').eq('id', userId).single();
-      if (userProfile) {
-        const freshMetrics = await calcMetrics(userProfile);
-        realRate = freshMetrics.rate || 0;
-        isCertified = userProfile.is_certified;
-      }
-    } catch (err) {
-      console.warn("Failed to fetch profile in registerSale, using fallbacks:", err);
-      realRate = currentRate || (isCertified ? 0.07 : 0);
-    }
+      const sale = await api.post('/sales', {
+        userId,
+        planKey,
+        billingCycle,
+        sedeId: sedeId || 'sede-ec-1', // Auto-Etiquetado con contexto activo
+        customer: {
+          name: customerData.name,
+          phone: customerData.phone,
+          email: customerData.email || null,
+          company: customerData.company || null,
+          notes: customerData.notes || null,
+          profileType: customerData.profileType || DEFAULT_PROFILE_TYPE,
+        },
+      });
 
-    // Si está certificado pero por alguna razón la tasa sigue siendo 0, aplicar el fallback de comisión base (7% para vendedor / 12% para distribuidor)
-    if (isCertified && realRate === 0) {
-      realRate = 0.07;
-    }
-
-    const commission = planKey === 'CONNECTA' ? 0 : (isCertified && realRate > 0 ? basePrice * realRate : 0);
-
-    const currentDate = new Date();
-    const monthlyBillingDateNote = `[COBRO MENSUAL: DÍA ${currentDate.getDate()} DE CADA MES]`;
-    const trialNote = `[PRUEBA GRATUITA: 7 DÍAS]`;
-    
-    let notes = customerData.notes || null;
-    if (planKey === 'CONNECTA') {
-      notes = customerData.notes ? `${trialNote} ${customerData.notes}` : trialNote;
-    } else if (isMonthly) {
-      notes = customerData.notes ? `${monthlyBillingDateNote} ${customerData.notes}` : monthlyBillingDateNote;
-    }
-
-    const newSale = {
-      seller_id: userId,
-      plan_type: planKey === 'CONNECTA' ? 'CONNECTA 7 DIAS' : `${planKey} ${isMonthly ? 'MENSUAL' : 'ANUAL'}`,
-      amount: basePrice,
-      commission_earned: commission,
-      customer_name: customerData.name,
-      customer_phone: customerData.phone,
-      customer_email: customerData.email || null,
-      customer_company: customerData.company || null,
-      customer_notes: notes,
-      status: 'COMPLETED',
-      sede_id: sedeId || 'sede-ec-1', // Auto-Etiquetado con contexto activo
-      profile_type: customerData.profileType || DEFAULT_PROFILE_TYPE
-    };
-
-    try {
-      let { data: sale, error } = await supabase
-        .from('sales')
-        .insert([newSale])
-        .select()
-        .single();
-
-      // Compatibilidad: si la columna profile_type todavía no existe en la base
-      // (migración pendiente), reintentar sin ella para no perder la venta.
-      if (error && /profile_type/i.test(error.message || '')) {
-        console.warn("⚠️ Columna 'profile_type' ausente en Supabase — reintentando sin ella. Ejecuta supabase/schema.sql.");
-        const { profile_type, ...saleWithoutProfile } = newSale;
-        ({ data: sale, error } = await supabase
-          .from('sales')
-          .insert([saleWithoutProfile])
-          .select()
-          .single());
-      }
-
-      if (error) throw new Error(error.message);
-
-      const completeSale = { ...newSale, ...sale };
       const cached = localStorage.getItem('connexo_sales') || '[]';
       const sales = JSON.parse(cached);
-      if (!sales.some(s => s.id === completeSale.id)) {
-        sales.push(completeSale);
+      if (!sales.some(s => s.id === sale.id)) {
+        sales.push(sale);
         safeSetItem('connexo_sales', JSON.stringify(sales));
       }
 
-      // Actualizar billetera del SELLER localmente y en db
-      if (commission > 0) {
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('wallet_balance')
-          .eq('id', userId)
-          .single();
-          
-        if (profile) {
-          const newBalance = Number(profile.wallet_balance || 0) + commission;
-          await supabase
-            .from('profiles')
-            .update({ wallet_balance: newBalance })
-            .eq('id', userId);
-          
-          if (_currentUser && _currentUser.id === userId) {
-              _currentUser.wallet_balance = newBalance;
-          }
-        }
-      }
-
-      // ---------------------------------------------------
-      // LÓGICA DE DISTRIBUIDOR (COMISIÓN POR JERARQUÍA / OVERRIDE)
-      // ---------------------------------------------------
-      let parentOverride = 0;
-      let parentId = null;
-      
-      try {
-        const { data: profile } = await supabase.from('profiles').select('parent_id').eq('id', userId).single();
-        if (profile?.parent_id) {
-          parentId = profile.parent_id;
-          const { data: parentProfile } = await supabase.from('profiles').select('*').eq('id', parentId).single();
-          // El padre debe ser distribuidor certificado para ganar sobreventa
-          if (parentProfile && parentProfile.role === 'DISTRIBUTOR' && parentProfile.is_certified) {
-             const parentMetrics = await calcMetrics(parentProfile);
-             const parentRate = parentMetrics.rate || 0;
-             if (parentRate > 0) {
-               parentOverride = basePrice * parentRate;
-             }
-          }
-        }
-      } catch (e) {
-        console.warn("⚠️ Fallback calculando override de distribuidor", e.message);
-        const cachedTeam = localStorage.getItem('connexo_team') || '[]';
-        const team = JSON.parse(cachedTeam);
-        const userLocal = team.find(t => t.id === userId);
-        if (userLocal && userLocal.parent_id) {
-           parentId = userLocal.parent_id;
-           const parentLocal = team.find(t => t.id === parentId);
-           if (parentLocal && parentLocal.role === 'DISTRIBUTOR' && parentLocal.is_certified) {
-             const parentRate = 0.12; // Base para distribuidor
-             if (parentRate > 0) {
-                parentOverride = basePrice * parentRate;
-             }
-           }
-        }
-      }
-
-      if (parentOverride > 0 && parentId) {
-        try {
-          const { data: parentData } = await supabase.from('profiles').select('wallet_balance').eq('id', parentId).single();
-          if (parentData) {
-            const newParentBalance = Number(parentData.wallet_balance || 0) + parentOverride;
-            await supabase.from('profiles').update({ wallet_balance: newParentBalance }).eq('id', parentId);
-          }
-        } catch(e) { /* ignore db error for parent wallet */ }
-        
-        // Cache local del padre
-        const cachedTeam = localStorage.getItem('connexo_team') || '[]';
-        let team = JSON.parse(cachedTeam);
-        const pIdx = team.findIndex(t => t.id === parentId);
-        if (pIdx !== -1) {
-           team[pIdx].wallet_balance = Number(team[pIdx].wallet_balance || 0) + parentOverride;
-           safeSetItem('connexo_team', JSON.stringify(team));
-        }
+      if (sale.commission_earned > 0 && _currentUser && _currentUser.id === userId) {
+        _currentUser.wallet_balance = Number(_currentUser.wallet_balance || 0) + Number(sale.commission_earned);
       }
 
       _metricsCache.clear(); // ⚡ Invalidad cache de métricas en tiempo real
-      return completeSale;
+      return sale;
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para registerSale:", err.message);
+      const isMonthly = billingCycle === 'monthly';
+      const { basePrice, planType } = planOffline(planKey, isMonthly);
+      let rate = currentRate || (isCertified ? 0.07 : 0);
+      if (isCertified && rate === 0) rate = 0.07;
+      const commission = planKey === 'CONNECTA' ? 0 : (isCertified && rate > 0 ? basePrice * rate : 0);
+
       const cached = localStorage.getItem('connexo_sales') || '[]';
       const sales = JSON.parse(cached);
       const newLocalSale = {
-        ...newSale,
+        seller_id: userId,
+        plan_type: planType,
+        amount: basePrice,
+        commission_earned: commission,
+        customer_name: customerData.name,
+        customer_phone: customerData.phone,
+        customer_email: customerData.email || null,
+        customer_company: customerData.company || null,
+        customer_notes: customerData.notes || null,
+        status: 'COMPLETED',
+        sede_id: sedeId || 'sede-ec-1',
+        profile_type: customerData.profileType || DEFAULT_PROFILE_TYPE,
         id: `sale-${Date.now()}`,
         created_at: new Date().toISOString()
       };
       sales.push(newLocalSale);
       safeSetItem('connexo_sales', JSON.stringify(sales));
-      
+
       if (commission > 0) {
         if (_currentUser && _currentUser.id === userId) {
           _currentUser.wallet_balance = Number(_currentUser.wallet_balance || 0) + commission;
@@ -601,7 +231,7 @@ export const dataService = {
           safeSetItem('connexo_team', JSON.stringify(team));
         }
       }
-      
+
       _metricsCache.clear();
       return newLocalSale;
     }
@@ -612,19 +242,11 @@ export const dataService = {
   // pidiendo solo el mes en curso —que es lo único que necesita el dashboard—
   // y trae el resto del histórico después, sin bloquear la pantalla.
   async getSales(userId, { desde = null } = {}) {
-    let supabaseData = [];
+    let remoteData = [];
     try {
-      let query = supabase
-        .from('sales')
-        .select('*')
-        .eq('seller_id', userId)
-        .order('created_at', { ascending: false });
-      if (desde) query = query.gte('created_at', desde);
-      const { data, error } = await query;
-      if (error) throw new Error(error.message);
-      supabaseData = data || [];
+      remoteData = (await api.get('/sales', { sellerId: userId, desde })) || [];
     } catch (err) {
-      console.warn("⚠️ Error en Supabase para getSales, usando LocalStorage:", err.message);
+      console.warn("⚠️ Error en el API para getSales, usando LocalStorage:", err.message);
     }
 
     const cached = localStorage.getItem('connexo_sales');
@@ -632,19 +254,15 @@ export const dataService = {
       const locales = JSON.parse(cached).filter(s =>
         s.seller_id === userId && (!desde || (s.created_at && s.created_at >= desde))
       );
-      fusionarPorId(supabaseData, locales);
+      fusionarPorId(remoteData, locales);
     }
-    return ordenarPorFechaDesc(supabaseData);
+    return ordenarPorFechaDesc(remoteData);
   },
 
   /** Cuántas ventas tiene en total, sin traer ni una fila. */
   async countSales(userId) {
     try {
-      const { count, error } = await supabase
-        .from('sales')
-        .select('*', { count: 'exact', head: true })
-        .eq('seller_id', userId);
-      if (error) throw error;
+      const { count } = await api.get('/sales/count', { sellerId: userId });
       return count || 0;
     } catch (err) {
       console.warn('⚠️ No se pudo contar las ventas:', err.message);
@@ -654,44 +272,29 @@ export const dataService = {
 
   // Sales de todo el equipo (distribuidor / super admin)
   async getSalesForTeam(userId, role, { desde = null } = {}) {
-    let supabaseData = [];
+    let remoteData = [];
     let teamIds = [userId];
+    let remoteOk = false;
 
     try {
-      if (role !== ROLES.SUPER_ADMIN) {
-        const { data: team } = await supabase
-          .from('profiles')
-          .select('id')
-          .eq('parent_id', userId);
-        if (team?.length) teamIds = [userId, ...team.map(m => m.id)];
-      }
-
-      // PostgREST devuelve como máximo 1000 filas por request: hay que paginar
-      // o el historial de meses viejos aparece incompleto (ver Lección #7).
-      const PAGE = 1000;
-      for (let inicio = 0; ; inicio += PAGE) {
-        let query = supabase.from('sales').select('*')
-          .order('created_at', { ascending: false })
-          .range(inicio, inicio + PAGE - 1);
-        if (role !== ROLES.SUPER_ADMIN) {
-          query = query.in('seller_id', teamIds);
-        }
-        if (desde) query = query.gte('created_at', desde);
-
-        const { data, error } = await query;
-        if (error) throw new Error(error.message);
-        supabaseData.push(...(data || []));
-        if (!data || data.length < PAGE) break;
-      }
+      remoteData = (await api.get('/sales/team', { userId, role, desde })) || [];
+      remoteOk = true;
     } catch (err) {
-      console.warn("⚠️ Error en Supabase para getSalesForTeam, usando LocalStorage:", err.message);
-      if (role !== ROLES.SUPER_ADMIN) {
+      console.warn("⚠️ Error en el API para getSalesForTeam, usando LocalStorage:", err.message);
+    }
+
+    if (role !== ROLES.SUPER_ADMIN) {
+      try {
+        if (!remoteOk) throw new Error('sin conexión');
+        const team = await api.get(`/profiles/${userId}/team`);
+        teamIds = [userId, ...(team || []).map(m => m.id)];
+      } catch {
         const localTeam = JSON.parse(localStorage.getItem('connexo_team') || '[]');
         const children = localTeam.filter(t => t.parent_id === userId).map(t => t.id);
         teamIds = [userId, ...children];
       }
     }
-    
+
     const cached = localStorage.getItem('connexo_sales');
     if (cached) {
       const localSales = JSON.parse(cached);
@@ -700,22 +303,15 @@ export const dataService = {
         (role === ROLES.SUPER_ADMIN || equipo.has(s.seller_id)) &&
         (!desde || (s.created_at && s.created_at >= desde))
       );
-      fusionarPorId(supabaseData, filteredLocal);
+      fusionarPorId(remoteData, filteredLocal);
     }
-    return ordenarPorFechaDesc(supabaseData);
+    return ordenarPorFechaDesc(remoteData);
   },
 
   /** Total de ventas del equipo sin traer filas (para el dato "Histórico: N"). */
   async countSalesForTeam(userId, role) {
     try {
-      let query = supabase.from('sales').select('*', { count: 'exact', head: true });
-      if (role !== ROLES.SUPER_ADMIN) {
-        const { data: team } = await supabase.from('profiles').select('id').eq('parent_id', userId);
-        const ids = team?.length ? [userId, ...team.map(m => m.id)] : [userId];
-        query = query.in('seller_id', ids);
-      }
-      const { count, error } = await query;
-      if (error) throw error;
+      const { count } = await api.get('/sales/team/count', { userId, role });
       return count || 0;
     } catch (err) {
       console.warn('⚠️ No se pudo contar las ventas del equipo:', err.message);
@@ -725,14 +321,7 @@ export const dataService = {
 
   async updateSale(saleId, updates) {
     try {
-      const { data, error } = await supabase
-        .from('sales')
-        .update(updates)
-        .eq('id', saleId)
-        .select()
-        .single();
-
-      if (error) throw error;
+      const data = await api.patch(`/sales/${saleId}`, updates);
 
       const cached = localStorage.getItem('connexo_sales');
       if (cached) {
@@ -762,26 +351,12 @@ export const dataService = {
 
   async deleteSale(saleId, userId) {
     try {
-      // 1. Obtener la venta para saber la comisión y monto reversado
-      const { data: sale } = await supabase.from('sales').select('*').eq('id', saleId).single();
-      if (!sale) throw new Error("Venta no encontrada");
-      
-      const commToRevert = Number(sale.commission_earned || 0);
+      // El servidor borra la venta y revierte la comisión de la billetera.
+      await api.delete(`/sales/${saleId}`, { userId });
 
-      // 2. Borrar la venta física
-      const { error } = await supabase.from('sales').delete().eq('id', saleId);
-      if (error) throw error;
-
-      // 3. Revertir balance de billetera del vendedor si hay comisión
-      if (commToRevert > 0) {
-         const { data: profile } = await supabase.from('profiles').select('wallet_balance').eq('id', userId).single();
-         if (profile) {
-            const newBalance = Math.max(0, Number(profile.wallet_balance || 0) - commToRevert);
-            await supabase.from('profiles').update({ wallet_balance: newBalance }).eq('id', userId);
-            if (_currentUser && _currentUser.id === userId) {
-               _currentUser.wallet_balance = newBalance;
-            }
-         }
+      if (_currentUser && _currentUser.id === userId) {
+        const fresh = await this.getProfile(userId);
+        if (fresh) _currentUser.wallet_balance = fresh.wallet_balance;
       }
 
       // Limpiar cache local
@@ -790,7 +365,7 @@ export const dataService = {
          const sales = JSON.parse(cached).filter(s => s.id !== saleId);
          safeSetItem('connexo_sales', JSON.stringify(sales));
       }
-      
+
       _metricsCache.clear();
       return true;
     } catch (err) {
@@ -808,33 +383,26 @@ export const dataService = {
   },
 
   async getTeam(parentId) {
-    let supabaseData = [];
+    let remoteData = [];
     try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select(PROFILE_LIST_COLUMNS)
-        .eq('parent_id', parentId)
-        .order('created_at', { ascending: true });
-        
-      if (error) throw new Error(error.message);
-      supabaseData = data ? data.map(({ password, ...rest }) => rest) : [];
+      remoteData = (await api.get(`/profiles/${parentId}/team`)) || [];
     } catch (err) {
-      console.warn("⚠️ Error en Supabase para getTeam, usando solo LocalStorage:", err.message);
+      console.warn("⚠️ Error en el API para getTeam, usando solo LocalStorage:", err.message);
     }
 
     const cached = localStorage.getItem('connexo_team');
     if (cached) {
       const localTeam = JSON.parse(cached).filter(t => t.parent_id === parentId).map(({ password, ...rest }) => rest);
-      
+
       // Purge zombies
       const allLocalTeam = JSON.parse(cached);
       const updatedLocalTeam = allLocalTeam.filter(l => {
          if (typeof l.id === 'string' && l.id.startsWith('profile-')) return true; // keep pure offline
-         return supabaseData.some(su => su.id === l.id) || l.parent_id !== parentId; // keep if found in cloud OR not belonging to this specific team query
+         return remoteData.some(su => su.id === l.id) || l.parent_id !== parentId; // keep if found in cloud OR not belonging to this specific team query
       });
       if (updatedLocalTeam.length !== allLocalTeam.length) safeSetItem('connexo_team', JSON.stringify(updatedLocalTeam));
 
-      supabaseData = supabaseData.map(su => {
+      remoteData = remoteData.map(su => {
         const localMatch = localTeam.find(l => l.id === su.id || l.email === su.email);
         if (localMatch && !su.sede_asignada && localMatch.sede_asignada) {
           return { ...su, sede_asignada: localMatch.sede_asignada };
@@ -843,74 +411,30 @@ export const dataService = {
       });
 
       localTeam.forEach(localUser => {
-        if (!supabaseData.some(su => su.id === localUser.id || su.email === localUser.email)) {
-          supabaseData.push(localUser);
+        if (!remoteData.some(su => su.id === localUser.id || su.email === localUser.email)) {
+          remoteData.push(localUser);
         }
       });
     }
-    return supabaseData;
+    return remoteData;
   },
 
   async addTeamMember(parentId, userData) {
     // Se guarda normalizado (sin espacios y en minúsculas) para que coincida
     // siempre con lo que teclee la persona al entrar. Ver `login`.
     const email = (userData.email || '').trim().toLowerCase();
-    let calculatedSede = userData.sede_asignada || null;
-
-    // Si no viene sede asignada, intentamos obtenerla del padre
-    if (!calculatedSede && parentId) {
-      try {
-        const { data: parentProfile } = await supabase
-          .from('profiles')
-          .select('sede_asignada')
-          .eq('id', parentId)
-          .single();
-        if (parentProfile?.sede_asignada && parentProfile.sede_asignada !== 'GLOBAL' && parentProfile.sede_asignada !== 'null') {
-          calculatedSede = parentProfile.sede_asignada;
-        }
-      } catch (err) {
-        console.warn("Error fetching parent profile for sede fallback:", err);
-      }
-    }
-
-    // Si aún no hay sede asignada, usamos el fallback de email (ve -> Venezuela, si no Ecuador)
-    if (!calculatedSede) {
-      calculatedSede = email.includes('ve') ? 'sede-ve-1' : 'sede-ec-1';
-    }
-
-    const newProfile = {
-      full_name: userData.name,
-      email,
-      password: (userData.password || 'connexo123').trim(),
-      role: userData.role || ROLES.SELLER,
-      tier: userData.tier || null,
-      tier_start_date: userData.tier ? new Date().toISOString() : null,
-      is_certified: false,
-      wallet_balance: 0,
-      parent_id: parentId,
-      sede_asignada: calculatedSede
-    };
 
     try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .insert([newProfile])
-        .select()
-        .single();
-
-      if (error) {
-        if (error.code === '23505') {
-          // Mensaje ya redactado para la persona: se relanza tal cual, sin el
-          // prefijo genérico de más abajo.
-          const dup = new Error(`Ya existe una cuenta con el correo ${email}.`);
-          dup.yaExplicado = true;
-          throw dup;
-        }
-        throw new Error(error.message);
-      }
-      const { password, ...safeProfile } = data;
-
-      const completeProfile = { ...newProfile, ...safeProfile };
+      // El servidor resuelve la sede (pedida → del padre → por correo) y
+      // guarda la clave temporal hasheada.
+      const completeProfile = await api.post(`/profiles/${parentId}/team`, {
+        name: userData.name,
+        email,
+        password: (userData.password || 'connexo123').trim(),
+        role: userData.role || ROLES.SELLER,
+        tier: userData.tier || null,
+        sede_asignada: userData.sede_asignada || null,
+      });
 
       // La caché es un extra (Lección #8): el usuario YA está en la base, así
       // que un fallo aquí no puede tumbar la creación ni caer al fallback
@@ -928,58 +452,46 @@ export const dataService = {
 
       return completeProfile;
     } catch (err) {
-      if (err.yaExplicado) throw err;
-      // Si el error NO es de red (ej: duplicado), abortamos y lo mostramos al usuario
-      if (err.message && !err.message.toLowerCase().includes('fetch')) {
-        console.error("⚠️ Error de Supabase al agregar usuario:", err.message);
+      // Mensaje ya redactado para la persona (correo duplicado): se relanza tal cual.
+      if (err instanceof ApiError && err.status === 409) throw new Error(err.message);
+      // Si el error NO es de red, abortamos y lo mostramos al usuario
+      if (!(err instanceof ApiError && err.isNetworkError)) {
+        console.error("⚠️ Error del API al agregar usuario:", err.message);
         throw new Error("No se pudo registrar: " + err.message);
       }
-      
+
       console.warn("⚠️ Usando LocalStorage para agregar miembro de equipo:", err.message);
       const cached = localStorage.getItem('connexo_team') || '[]';
       const team = JSON.parse(cached);
-      
+
       const newLocalProfile = {
-        ...newProfile,
+        full_name: userData.name,
+        email,
+        role: userData.role || ROLES.SELLER,
+        tier: userData.tier || null,
+        tier_start_date: userData.tier ? new Date().toISOString() : null,
+        is_certified: false,
+        wallet_balance: 0,
+        parent_id: parentId,
+        sede_asignada: userData.sede_asignada || (email.includes('ve') ? 'sede-ve-1' : 'sede-ec-1'),
         id: `profile-${Date.now()}`
       };
-      
+
       if (team.some(t => t.email === newLocalProfile.email)) {
         throw new Error('Ya existe un usuario con este correo (Offline).');
       }
-      
+
       team.push(newLocalProfile);
       safeSetItem('connexo_team', JSON.stringify(team));
-      
-      const { password, ...safeProfile } = newLocalProfile;
-      return safeProfile;
+      return newLocalProfile;
     }
   },
 
   async deleteTeamMember(userId) {
     try {
-      // 1. Borrar dependencias directas para evitar Foreign Key constraints
-      await supabase.from('sales').delete().eq('seller_id', userId);
-      await supabase.from('inventory_requests').delete().eq('distributor_id', userId);
+      // El servidor borra sus ventas, pedidos, dependientes directos y el perfil.
+      await api.delete(`/profiles/${userId}`);
 
-      // 2. Obtener y borrar en cascada a sus vendedores dependientes y sus ventas
-      const { data: dependents } = await supabase.from('profiles').select('id').eq('parent_id', userId);
-      if (dependents && dependents.length > 0) {
-        for (const dep of dependents) {
-           await supabase.from('sales').delete().eq('seller_id', dep.id);
-           await supabase.from('inventory_requests').delete().eq('distributor_id', dep.id);
-           await supabase.from('profiles').delete().eq('id', dep.id);
-        }
-      }
-
-      // 3. Borrar el perfil del usuario objetivo
-      const { error } = await supabase
-        .from('profiles')
-        .delete()
-        .eq('id', userId);
-      
-      if (error) throw new Error(error.message);
-      
       const cached = localStorage.getItem('connexo_team');
       if (cached) {
         let team = JSON.parse(cached);
@@ -988,16 +500,14 @@ export const dataService = {
       }
       return true;
     } catch (err) {
-      console.warn("⚠️ Error en Supabase al eliminar:", err.message);
+      console.warn("⚠️ Error en el API al eliminar:", err.message);
       throw new Error("No se pudo eliminar el usuario en la base de datos: " + err.message);
     }
   },
 
   async getProfile(userId) {
     try {
-      const { data, error } = await supabase.from('profiles').select('*').eq('id', userId).single();
-      if (error) throw error;
-      return data;
+      return await api.get(`/profiles/${userId}`);
     } catch(e) {
       const cached = localStorage.getItem('connexo_team');
       if (cached) {
@@ -1007,27 +517,20 @@ export const dataService = {
     }
   },
 
-  // Perfil completo por correo, sin comprobar contraseña. Lo usa el Super Admin
-  // para "entrar como" una cuenta de prueba. Devuelve null si no existe.
-  async getProfileByEmail(rawEmail) {
-    const email = (rawEmail || '').trim().toLowerCase();
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('email', email)
-      .maybeSingle();
-    if (error) throw new Error(error.message);
-    return data;
+  // Super Admin → "entrar como" una cuenta de prueba, sin su contraseña.
+  // Devuelve { user, token } de esa cuenta, o null si no existe.
+  async impersonate(rawEmail) {
+    try {
+      return await api.post('/auth/impersonate', { email: rawEmail });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
   },
 
   async certifyUser(userId) {
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({ is_certified: true })
-        .eq('id', userId);
-        
-      if (error) throw new Error(error.message);
+      await api.post(`/profiles/${userId}/certify`);
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para certifyUser:", err.message);
       const cached = localStorage.getItem('connexo_team') || '[]';
@@ -1040,7 +543,7 @@ export const dataService = {
         throw new Error('Usuario no encontrado en caché local al certificar');
       }
     }
-    
+
     if (_currentUser && (_currentUser.id === userId || _currentUser.uid === userId)) {
       _currentUser.is_certified = true;
     }
@@ -1049,30 +552,25 @@ export const dataService = {
   },
 
   async getAllProfiles() {
-    let supabaseData = [];
+    let remoteData = [];
     try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select(PROFILE_LIST_COLUMNS)
-        .order('created_at', { ascending: false });
-      if (error) throw new Error(error.message);
-      supabaseData = data || [];
+      remoteData = (await api.get('/profiles')) || [];
     } catch (err) {
-      console.warn("⚠️ Error en Supabase para getAllProfiles, usando solo LocalStorage:", err.message);
+      console.warn("⚠️ Error en el API para getAllProfiles, usando solo LocalStorage:", err.message);
     }
 
     const cached = localStorage.getItem('connexo_team');
     if (cached) {
       const localTeam = JSON.parse(cached);
-      
+
       // Purge zombies
       const updatedLocalTeam = localTeam.filter(l => {
          if (typeof l.id === 'string' && l.id.startsWith('profile-')) return true; // keep pure offline
-         return supabaseData.some(su => su.id === l.id); // keep if still in cloud
+         return remoteData.some(su => su.id === l.id); // keep if still in cloud
       });
       if (updatedLocalTeam.length !== localTeam.length) safeSetItem('connexo_team', JSON.stringify(updatedLocalTeam));
 
-      supabaseData = supabaseData.map(su => {
+      remoteData = remoteData.map(su => {
         const localMatch = localTeam.find(l => l.id === su.id || l.email === su.email);
         if (localMatch && !su.sede_asignada && localMatch.sede_asignada) {
           return { ...su, sede_asignada: localMatch.sede_asignada };
@@ -1081,43 +579,30 @@ export const dataService = {
       });
 
       localTeam.forEach(localUser => {
-        if (!supabaseData.some(su => su.id === localUser.id || su.email === localUser.email)) {
-          supabaseData.push(localUser);
+        if (!remoteData.some(su => su.id === localUser.id || su.email === localUser.email)) {
+          remoteData.push(localUser);
         }
       });
     }
-    return supabaseData;
+    return remoteData;
   },
 
   async updateProfile(userId, updates) {
     // Mismo criterio que en `addTeamMember`: si se edita el correo, se guarda
-    // normalizado para que el login lo encuentre.
+    // normalizado para que el login lo encuentre. Una clave nueva la hashea
+    // el servidor.
     if (typeof updates.email === 'string') {
       updates = { ...updates, email: updates.email.trim().toLowerCase() };
     }
     try {
-      const { data, error } = await supabase
-        .from('profiles')
-        .update(updates)
-        .eq('id', userId)
-        .select()
-        .single();
-      if (error) {
-        // Un error de DATOS (correo duplicado, columna inexistente…) no se
-        // arregla escribiendo en la caché local: hay que reportarlo tal cual
-        // para que se pueda corregir. Al fallback solo se cae si falla la RED.
-        const fallo = new Error(
-          error.code === '23505'
-            ? 'Ese correo ya está registrado por otro usuario.'
-            : error.message
-        );
-        fallo.esDeDatos = true;
-        throw fallo;
-      }
+      const data = await api.patch(`/profiles/${userId}`, updates);
       _metricsCache.clear(); // ⚡ Invalidad cache de métricas en tiempo real
       return data;
     } catch (err) {
-      if (err.esDeDatos) throw err;
+      // Un error de DATOS (correo duplicado, columna inexistente…) no se
+      // arregla escribiendo en la caché local: hay que reportarlo tal cual
+      // para que se pueda corregir. Al fallback solo se cae si falla la RED.
+      if (!(err instanceof ApiError && err.isNetworkError)) throw new Error(err.message);
       console.warn("⚠️ Usando LocalStorage para updateProfile:", err.message);
       const cached = localStorage.getItem('connexo_team') || '[]';
       let team = JSON.parse(cached);
@@ -1136,100 +621,65 @@ export const dataService = {
   },
 
   // ─── CUMPLIMIENTO: términos, RUC y pagos con estado de factura ─────────────
-  // ⚠️ Requieren `supabase/migrations/20261118000000_ruc_terminos_pagos.sql`.
-  // Mientras no se ejecute, degradan en silencio y nada se rompe.
 
   /** Registra la aceptación de los términos (fecha y versión) en el perfil. */
   async acceptTerms(userId, version) {
     const ahora = new Date().toISOString();
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({ terms_accepted_at: ahora, terms_version: version })
-        .eq('id', userId);
-      if (error) throw error;
+      await api.patch(`/profiles/${userId}`, { terms_accepted_at: ahora, terms_version: version });
       return { terms_accepted_at: ahora, terms_version: version, persisted: true };
     } catch (err) {
-      // Sin columnas (migración pendiente) o sin red: se deja una marca local
-      // para no pedir la aceptación en bucle. La fecha NO queda en la base.
+      // Sin red: se deja una marca local para no pedir la aceptación en bucle.
+      // La fecha NO queda en la base.
       console.warn('⚠️ No se pudo guardar la aceptación de términos en la base:', err?.message);
       safeSetItem(`connexo_terms_${userId}`, JSON.stringify({ version, at: ahora }));
       return { terms_accepted_at: ahora, terms_version: version, persisted: false };
     }
   },
 
-  /** Super Admin: RUC y aceptación de cada perfil → { [id]: {...} } (o null si falta la migración). */
+  /** Super Admin: RUC y aceptación de cada perfil → { [id]: {...} } (o null si falla). */
   async getCompliance() {
     try {
-      const { data, error } = await supabase.from('profiles').select(COMPLIANCE_COLUMNS);
-      if (error) throw error;
+      const data = await api.get('/profiles/compliance');
       return Object.fromEntries((data || []).map(p => [p.id, p]));
     } catch (err) {
-      if (!esErrorDeEsquema(err)) console.warn('⚠️ getCompliance:', err?.message);
+      console.warn('⚠️ getCompliance:', err?.message);
       return null;
     }
   },
 
-  /** Pagos de un vendedor, del más reciente al más antiguo → { rows, missing }. */
+  /** Pagos de un vendedor, del más reciente al más antiguo → { rows }. */
   async getPayouts(sellerId) {
     try {
-      const { data, error } = await supabase
-        .from('payouts')
-        .select('*')
-        .eq('seller_id', sellerId)
-        .order('period', { ascending: false })
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      return { rows: data || [], missing: false };
+      return { rows: (await api.get('/payouts', { seller_id: sellerId })) || [] };
     } catch (err) {
-      if (!esErrorDeEsquema(err)) console.warn('⚠️ getPayouts:', err?.message);
-      return { rows: [], missing: esErrorDeEsquema(err) };
+      console.warn('⚠️ getPayouts:', err?.message);
+      return { rows: [] };
     }
   },
 
-  async createPayout(payout) {
-    const { data, error } = await supabase.from('payouts').insert([payout]).select().single();
-    if (error) throw new Error(this._errorDePagos(error));
-    return data;
+  createPayout(payout) {
+    return api.post('/payouts', payout);
   },
 
-  async updatePayout(id, updates) {
-    const { data, error } = await supabase.from('payouts').update(updates).eq('id', id).select().single();
-    if (error) throw new Error(this._errorDePagos(error));
-    return data;
+  updatePayout(id, updates) {
+    return api.patch(`/payouts/${id}`, updates);
   },
 
   async deletePayout(id) {
-    const { error } = await supabase.from('payouts').delete().eq('id', id);
-    if (error) throw new Error(this._errorDePagos(error));
+    await api.delete(`/payouts/${id}`);
     return true;
   },
 
-  _errorDePagos(error) {
-    return esErrorDeEsquema(error)
-      ? 'Los pagos aún no están habilitados en la base de datos (falta ejecutar la actualización de Supabase).'
-      : error.message;
-  },
-
   // ─── NOTIFICACIONES ────────────────────────────────────────────────────────
-  // Toda escritura aquí acaba disparando el webhook de Supabase → sendPush, así
-  // que da igual si la notificación la crea un trigger de la base o la app.
-  //
-  // ⚠️ Degradan en silencio: mientras no se haya ejecutado
-  // `supabase/migrations/20260806120000_setup_notifications.sql`, las tablas no
-  // existen y estas funciones devuelven vacío en vez de romper la app.
+  // Cada aviso que se crea (desde la app o por una regla del servidor) dispara
+  // la push y el tiempo real en el backend.
+  // Degradan en silencio: si el API falla devuelven vacío en vez de romper la app.
 
   async getNotifications(userId, limit = 40) {
     if (!userId) return [];
     try {
-      const { data, error } = await supabase
-        .from('notifications')
-        .select('*')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: false })
-        .limit(limit);
-      if (error) throw error;
-      return data || [];
+      return (await api.get('/notifications', { userId, limit })) || [];
     } catch (err) {
       console.warn('⚠️ No se pudieron leer las notificaciones:', err.message);
       return [];
@@ -1240,30 +690,10 @@ export const dataService = {
   async notify(userId, { type, title, body = null, url = null, data = {}, dedupeKey = null }) {
     if (!userId || !title) return null;
     try {
-      if (dedupeKey) {
-        const { data: previa } = await supabase
-          .from('notifications')
-          .select('id')
-          .eq('user_id', userId)
-          .eq('data->>dedupeKey', dedupeKey)
-          .limit(1);
-        if (previa && previa.length) return null; // ya se avisó
-      }
-      const fila = {
-        user_id: userId,
-        type,
-        title,
-        body,
-        url,
-        data: dedupeKey ? { ...data, dedupeKey } : data
-      };
-      const { data: creada, error } = await supabase
-        .from('notifications')
-        .insert([fila])
-        .select()
-        .single();
-      if (error) throw error;
-      return creada;
+      const { notification } = await api.post('/notifications', {
+        userId, type, title, body, url, data, dedupeKey,
+      });
+      return notification;
     } catch (err) {
       console.warn('⚠️ No se pudo crear la notificación:', err.message);
       return null;
@@ -1273,14 +703,11 @@ export const dataService = {
   /** Igual que notify, pero a todos los super admins. */
   async notifySuperAdmins(payload, exceptUserId = null) {
     try {
-      const { data: admins, error } = await supabase
-        .from('profiles')
-        .select('id')
-        .eq('role', ROLES.SUPER_ADMIN);
-      if (error) throw error;
-      const destinos = (admins || []).filter(a => a.id !== exceptUserId);
-      await Promise.all(destinos.map(a => this.notify(a.id, payload)));
-      return destinos.length;
+      const { count } = await api.post('/notifications/super-admins', {
+        ...payload,
+        exceptUserId,
+      });
+      return count;
     } catch (err) {
       console.warn('⚠️ No se pudo notificar a los super admins:', err.message);
       return 0;
@@ -1290,11 +717,7 @@ export const dataService = {
   async markNotificationsRead(userId) {
     if (!userId) return;
     try {
-      await supabase
-        .from('notifications')
-        .update({ read: true })
-        .eq('user_id', userId)
-        .eq('read', false);
+      await api.post('/notifications/read', { userId });
     } catch (err) {
       console.warn('⚠️ No se pudieron marcar como leídas:', err.message);
     }
@@ -1303,16 +726,9 @@ export const dataService = {
   // ─── GESTIÓN DE INVENTARIO (Real + LocalStorage Fallback) ──────────────────
   async getInventory(sedeContext = 'GLOBAL') {
     try {
-      let query = supabase.from('inventory').select('*');
-      if (sedeContext !== 'GLOBAL') {
-        const expectedSedeId = sedeContext === 'Venezuela' ? 'sede-ve-1' : 'sede-ec-1';
-        query = query.eq('sede_id', expectedSedeId);
-      }
-      const { data, error } = await query.order('name', { ascending: true });
-      if (error) throw error;
-      return data || [];
+      return (await api.get('/inventory', { sede: sedeContext })) || [];
     } catch (err) {
-      console.warn("⚠️ No se pudo cargar inventario de Supabase, usando LocalStorage fallback:", err.message);
+      console.warn("⚠️ No se pudo cargar inventario del API, usando LocalStorage fallback:", err.message);
       const cached = localStorage.getItem('connexo_inventory');
       let items = cached ? JSON.parse(cached) : [];
 
@@ -1352,58 +768,32 @@ export const dataService = {
   },
 
   async addInventoryItem(itemData) {
+    const newItem = {
+      name: itemData.name,
+      description: itemData.description || '',
+      category: itemData.category || 'NFC',
+      stock_quantity: Number(itemData.stock_quantity) || 0,
+      unit_type: itemData.unit_type || 'UNIDAD',
+      detail_packaging: itemData.detail_packaging || '',
+      price: Number(itemData.price) || 0,
+      sede_id: itemData.sede_id || 'sede-ec-1'
+    };
     try {
-      const newItem = {
-        name: itemData.name,
-        description: itemData.description || '',
-        category: itemData.category || 'NFC',
-        stock_quantity: Number(itemData.stock_quantity) || 0,
-        unit_type: itemData.unit_type || 'UNIDAD',
-        detail_packaging: itemData.detail_packaging || '',
-        price: Number(itemData.price) || 0,
-        sede_id: itemData.sede_id || 'sede-ec-1'
-      };
-
-      const { data, error } = await supabase
-        .from('inventory')
-        .insert([newItem])
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
+      return await api.post('/inventory', newItem);
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para agregar ítem:", err.message);
       const cached = localStorage.getItem('connexo_inventory') || '[]';
       const allItems = JSON.parse(cached);
-      const newItem = {
-        id: `inv-${Date.now()}`,
-        name: itemData.name,
-        description: itemData.description || '',
-        category: itemData.category || 'NFC',
-        stock_quantity: Number(itemData.stock_quantity) || 0,
-        unit_type: itemData.unit_type || 'UNIDAD',
-        detail_packaging: itemData.detail_packaging || '',
-        price: Number(itemData.price) || 0,
-        sede_id: itemData.sede_id || 'sede-ec-1'
-      };
-      allItems.push(newItem);
+      const localItem = { id: `inv-${Date.now()}`, ...newItem };
+      allItems.push(localItem);
       safeSetItem('connexo_inventory', JSON.stringify(allItems));
-      return newItem;
+      return localItem;
     }
   },
 
   async editInventoryItem(itemId, updates) {
     try {
-      const { data, error } = await supabase
-        .from('inventory')
-        .update(updates)
-        .eq('id', itemId)
-        .select()
-        .single();
-      
-      if (error) throw error;
-      return data;
+      return await api.patch(`/inventory/${itemId}`, updates);
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para editar ítem:", err.message);
       const items = await this.getInventory();
@@ -1419,12 +809,7 @@ export const dataService = {
 
   async deleteInventoryItem(itemId) {
     try {
-      const { error } = await supabase
-        .from('inventory')
-        .delete()
-        .eq('id', itemId);
-      
-      if (error) throw error;
+      await api.delete(`/inventory/${itemId}`);
       return true;
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para eliminar ítem:", err.message);
@@ -1437,27 +822,7 @@ export const dataService = {
 
   async updateInventoryStock(itemId, quantity, type = 'add') {
     try {
-      const items = await this.getInventory();
-      const item = items.find(i => i.id === itemId);
-      if (!item) throw new Error('Producto no encontrado');
-
-      let newStock = item.stock_quantity;
-      if (type === 'add') newStock += Number(quantity);
-      if (type === 'set') newStock = Number(quantity);
-      if (type === 'sub') {
-        if (newStock < quantity) throw new Error('Stock insuficiente');
-        newStock -= Number(quantity);
-      }
-
-      const { data, error } = await supabase
-        .from('inventory')
-        .update({ stock_quantity: newStock })
-        .eq('id', itemId)
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
+      return await api.post(`/inventory/${itemId}/stock`, { quantity: Number(quantity), type });
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para actualizar stock:", err.message);
       const items = await this.getInventory();
@@ -1480,21 +845,8 @@ export const dataService = {
 
   async createInventoryRequest(distributorId, itemsList, notes = '') {
     try {
-      const newRequest = {
-        distributor_id: distributorId,
-        items: itemsList, // Array de { product_id, quantity, product_name }
-        status: 'PENDING',
-        notes: notes
-      };
-
-      const { data, error } = await supabase
-        .from('inventory_requests')
-        .insert([newRequest])
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
+      // items: Array de { product_id, quantity, product_name }
+      return await api.post('/inventory-requests', { distributorId, items: itemsList, notes });
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para solicitar stock:", err.message);
       const requests = await this.getInventoryRequests();
@@ -1514,14 +866,7 @@ export const dataService = {
 
   async getInventoryRequests(distributorId = null) {
     try {
-      let query = supabase.from('inventory_requests').select('*');
-      if (distributorId) {
-        query = query.eq('distributor_id', distributorId);
-      }
-      const { data, error } = await query.order('created_at', { ascending: false });
-
-      if (error) throw error;
-      return data || [];
+      return (await api.get('/inventory-requests', { distributorId })) || [];
     } catch (err) {
       console.warn("⚠️ Cargar solicitudes usando LocalStorage fallback:", err.message);
       const cached = localStorage.getItem('connexo_inventory_requests');
@@ -1535,31 +880,9 @@ export const dataService = {
 
   async updateRequestStatus(requestId, status) {
     try {
-      // Leer el estado PREVIO antes de actualizar: si se consulta después, el
-      // pedido ya figura APPROVED y el descuento de stock jamás se ejecuta
-      const { data: prevReq } = await supabase
-        .from('inventory_requests')
-        .select('*')
-        .eq('id', requestId)
-        .single();
-
-      const { data, error } = await supabase
-        .from('inventory_requests')
-        .update({ status })
-        .eq('id', requestId)
-        .select()
-        .single();
-
-      if (error) throw error;
-
-      // Si se aprueba y actualizó bien en DB, descontar stock automáticamente
-      // (solo si NO estaba ya aprobado, para no descontar dos veces)
-      if (status === 'APPROVED' && prevReq && prevReq.status !== 'APPROVED' && Array.isArray(prevReq.items)) {
-        for (const item of prevReq.items) {
-          await this.updateInventoryStock(item.product_id, item.quantity, 'sub');
-        }
-      }
-      return data;
+      // El servidor cambia el estado y, si se aprueba por primera vez,
+      // descuenta el stock de cada producto del pedido.
+      return await api.patch(`/inventory-requests/${requestId}/status`, { status });
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para actualizar estado del pedido:", err.message);
       const requests = localStorage.getItem('connexo_inventory_requests');
@@ -1581,14 +904,14 @@ export const dataService = {
 
   async getAcademyCourses() {
     try {
-      const { data, error } = await supabase.from('academy_courses').select('*');
-      if (!error && data && data.length > 0) return data;
+      const data = await api.get('/academy/courses');
+      if (data && data.length > 0) return data;
     } catch (e) {
       // Ignore
     }
     const cached = localStorage.getItem('connexo_academy_courses');
     if (cached) return JSON.parse(cached);
-    
+
     // Default initial academy materials
     const defaultCourses = [
       {
@@ -1650,7 +973,7 @@ export const dataService = {
 
   async saveAcademyCourses(courses) {
     try {
-      await supabase.from('academy_courses').upsert(courses);
+      await api.put('/academy/courses', courses);
     } catch (e) {
       // Ignore
     }
@@ -1659,212 +982,23 @@ export const dataService = {
 
   async purgeAllData() {
     try {
-      // Borrar todas las ventas
-      await supabase.from('sales').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-      // Borrar todos los pedidos de inventario
-      await supabase.from('inventory_requests').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-      // Borrar todos los usuarios (profiles) excepto el super admin principal
-      await supabase.from('profiles').delete()
-        .neq('email', MASTER_ADMIN_EMAIL || '__sin_admin__');
+      // Borra todas las ventas, pedidos y perfiles salvo el del admin maestro.
+      await api.post('/admin/purge');
     } catch (e) {
-      console.warn("Supabase purge error:", e);
+      console.warn("API purge error:", e);
     }
 
     _metricsCache.clear(); // ⚡ Invalidad cache de métricas en tiempo real
-
-    // Limpiar LocalStorage preservando la sesión del admin, avatars/insignias, el INVENTARIO/STOCK actual, las SEDES y el contexto de sede
-    const keysToPreserve = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && (
-        key === 'connexo_session' || 
-        key === 'connexo_inventory' ||
-        key === 'connexo_sedes' ||
-        key === 'connexo_selected_sede_context' ||
-        key.startsWith('connexo_avatar_') || 
-        key.startsWith('connexo_badges_')
-      )) {
-        keysToPreserve[key] = localStorage.getItem(key);
-      }
-    }
-    localStorage.clear();
-    Object.keys(keysToPreserve).forEach(key => {
-      localStorage.setItem(key, keysToPreserve[key]);
-    });
-    return true;
-  },
-
-  async seedTestData(parentId) {
-    const firstNames = ['Carlos', 'Andres', 'Daniel', 'Santiago', 'Mateo', 'Sebastian', 'Alejandro', 'Gabriel', 'Nicolas', 'Samuel'];
-    const lastNames = ['Gomez', 'Rodriguez', 'Perez', 'Sanchez', 'Martinez', 'Torres', 'Lopez', 'Diaz', 'Ramirez', 'Moreno'];
-
-    const sellers = [];
-    for (let i = 1; i <= 10; i++) {
-      const name = `${firstNames[i-1]} ${lastNames[i-1]}`;
-      const email = `vendedor.pro${i}@connexo.com`;
-      sellers.push({
-        full_name: name,
-        email: email,
-        password: 'connexo123',
-        role: ROLES.SELLER,
-        tier: 'PRO',
-        tier_start_date: new Date().toISOString(),
-        is_certified: true,
-        wallet_balance: 0,
-        parent_id: parentId || null
-      });
-    }
-
-    // 1. Insertar los 10 perfiles en Supabase
-    const { data: insertedSellers, error: sellerError } = await supabase
-      .from('profiles')
-      .insert(sellers)
-      .select();
-
-    if (sellerError) throw new Error("Error sembrando vendedores: " + sellerError.message);
-
-    // 2. Generar 40 ventas mensuales de prueba (PRO o ULTRA) para cada vendedor
-    const customerFirstNames = ['Maria', 'Ana', 'Laura', 'Isabella', 'Lucia', 'Sofia', 'Camila', 'Valentina', 'Victoria', 'Juliana'];
-    const customerLastNames = ['Ruiz', 'Giraldo', 'Soto', 'Herrera', 'Castro', 'Vargas', 'Rios', 'Mendoza', 'Munoz', 'Ortega'];
-
-    for (const seller of insertedSellers) {
-      const salesToInsert = [];
-      let totalSellerWallet = 0;
-      for (let j = 1; j <= 40; j++) {
-        const isProPlan = Math.random() > 0.4; // 60% PRO, 40% ULTRA
-        const planKey = isProPlan ? 'PRO' : 'ULTRA';
-        const basePrice = isProPlan ? 9.00 : 17.00; // Suscripción mensual
-        const rate = 0.07; // Vendedor PRO rate = 7%
-        const commission = basePrice * rate;
-        totalSellerWallet += commission;
-
-        const cName = `${customerFirstNames[Math.floor(Math.random() * 10)]} ${customerLastNames[Math.floor(Math.random() * 10)]}`;
-        const day = Math.floor(Math.random() * 28) + 1;
-
-        salesToInsert.push({
-          seller_id: seller.id,
-          plan_type: `${planKey} MENSUAL`,
-          amount: basePrice,
-          commission_earned: commission,
-          customer_name: cName,
-          customer_phone: `+593 9${Math.floor(Math.random() * 89999999 + 10000000)}`,
-          customer_email: `${cName.toLowerCase().replace(/\s+/g, '')}@gmail.com`,
-          customer_company: j % 3 === 0 ? `Empresa ${j}` : null,
-          customer_notes: `[COBRO MENSUAL: DÍA ${day} DE CADA MES] Sembrado de prueba.`,
-          status: 'COMPLETED'
-        });
-      }
-
-      // Insertar las ventas de ESTE vendedor de inmediato (no en bulk al final):
-      // si el proceso se interrumpe, los vendedores ya creados conservan sus ventas
-      const { error: salesError } = await supabase
-        .from('sales')
-        .insert(salesToInsert);
-
-      if (salesError) throw new Error("Error sembrando ventas: " + salesError.message);
-
-      // Actualizar billetera del vendedor con la suma acumulada de las comisiones
-      await supabase
-        .from('profiles')
-        .update({ wallet_balance: totalSellerWallet })
-        .eq('id', seller.id);
-    }
-
-    _metricsCache.clear();
-    return true;
-  },
-
-  async seedTestDataAnnual(parentId) {
-    const firstNames = ['Juan', 'Luis', 'Sandro', 'Roberto', 'Diego', 'Fernando', 'Ricardo', 'Alvaro', 'Oscar', 'Hugo'];
-    const lastNames = ['Silva', 'Castro', 'Pinto', 'Vargas', 'Rios', 'Sosa', 'Mendoza', 'Peralta', 'Flores', 'Benitez'];
-
-    const sellers = [];
-    for (let i = 1; i <= 10; i++) {
-      const name = `${firstNames[i-1]} ${lastNames[i-1]}`;
-      const email = `vendedor.anual${i}@connexo.com`;
-      sellers.push({
-        full_name: name,
-        email: email,
-        password: 'connexo123',
-        role: ROLES.SELLER,
-        tier: 'PRO',
-        tier_start_date: new Date().toISOString(),
-        is_certified: true,
-        wallet_balance: 0,
-        parent_id: parentId || null
-      });
-    }
-
-    // 1. Insertar los 10 perfiles en Supabase
-    const { data: insertedSellers, error: sellerError } = await supabase
-      .from('profiles')
-      .insert(sellers)
-      .select();
-
-    if (sellerError) throw new Error("Error sembrando vendedores anuales: " + sellerError.message);
-
-    // 2. Generar 40 ventas anuales de prueba (PRO o ULTRA) para cada vendedor
-    const customerFirstNames = ['Elena', 'Patricia', 'Clara', 'Diana', 'Gabriela', 'Raquel', 'Teresa', 'Ines', 'Beatriz', 'Alicia'];
-    const customerLastNames = ['Guzman', 'Navarro', 'Delgado', 'Acosta', 'Cabrera', 'Romero', 'Molina', 'Miranda', 'Suarez', 'Salazar'];
-
-    for (const seller of insertedSellers) {
-      const salesToInsert = [];
-      let totalSellerWallet = 0;
-      for (let j = 1; j <= 40; j++) {
-        const isProPlan = Math.random() > 0.4; // 60% PRO, 40% ULTRA
-        const planKey = isProPlan ? 'PRO' : 'ULTRA';
-        const basePrice = isProPlan ? 97.00 : 179.00; // Suscripción anual
-        const rate = 0.07; // Vendedor PRO rate = 7%
-        const commission = basePrice * rate;
-        totalSellerWallet += commission;
-
-        const cName = `${customerFirstNames[Math.floor(Math.random() * 10)]} ${customerLastNames[Math.floor(Math.random() * 10)]}`;
-
-        salesToInsert.push({
-          seller_id: seller.id,
-          plan_type: `${planKey} ANUAL`,
-          amount: basePrice,
-          commission_earned: commission,
-          customer_name: cName,
-          customer_phone: `+593 9${Math.floor(Math.random() * 89999999 + 10000000)}`,
-          customer_email: `${cName.toLowerCase().replace(/\s+/g, '')}@gmail.com`,
-          customer_company: j % 3 === 0 ? `Empresa ${j}` : null,
-          customer_notes: `Suscripción Anual. Sembrado de prueba.`,
-          status: 'COMPLETED'
-        });
-      }
-
-      // Insertar las ventas de ESTE vendedor de inmediato (no en bulk al final):
-      // si el proceso se interrumpe, los vendedores ya creados conservan sus ventas
-      const { error: salesError } = await supabase
-        .from('sales')
-        .insert(salesToInsert);
-
-      if (salesError) throw new Error("Error sembrando ventas anuales: " + salesError.message);
-
-      // Actualizar billetera del vendedor con la suma acumulada de las comisiones
-      await supabase
-        .from('profiles')
-        .update({ wallet_balance: totalSellerWallet })
-        .eq('id', seller.id);
-    }
-
-    _metricsCache.clear();
+    await this.purgeLocalCaches();
     return true;
   },
 
   // ─── GESTIÓN DE SEDES (Real + LocalStorage Fallback) ──────────────────
   async getSedes() {
     try {
-      const { data, error } = await supabase
-        .from('sedes')
-        .select('*')
-        .order('nombre_sede', { ascending: true });
-      
-      if (error) throw error;
-      return data || [];
+      return (await api.get('/sedes')) || [];
     } catch (err) {
-      console.warn("⚠️ No se pudo cargar sedes de Supabase, usando LocalStorage fallback:", err.message);
+      console.warn("⚠️ No se pudo cargar sedes del API, usando LocalStorage fallback:", err.message);
       const cached = localStorage.getItem('connexo_sedes');
       if (cached) return JSON.parse(cached);
 
@@ -1879,20 +1013,7 @@ export const dataService = {
 
   async addSede(sedeData) {
     try {
-      const newSede = {
-        nombre_sede: sedeData.nombre_sede,
-        pais: sedeData.pais,
-        created_at: new Date().toISOString()
-      };
-
-      const { data, error } = await supabase
-        .from('sedes')
-        .insert([newSede])
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
+      return await api.post('/sedes', { nombre_sede: sedeData.nombre_sede, pais: sedeData.pais });
     } catch (err) {
       console.warn("⚠️ Usando LocalStorage para agregar sede:", err.message);
       const sedes = await this.getSedes();
@@ -1908,44 +1029,15 @@ export const dataService = {
     }
   },
 
-  async editSede(sedeId, updates) {
-    try {
-      const { data, error } = await supabase
-        .from('sedes')
-        .update(updates)
-        .eq('id', sedeId)
-        .select()
-        .single();
-      
-      if (error) throw error;
-      return data;
-    } catch (err) {
-      console.warn("⚠️ Usando LocalStorage para editar sede:", err.message);
-      const sedes = await this.getSedes();
-      const idx = sedes.findIndex(s => s.id === sedeId);
-      if (idx !== -1) {
-        sedes[idx] = { ...sedes[idx], ...updates };
-        localStorage.setItem('connexo_sedes', JSON.stringify(sedes));
-        return sedes[idx];
-      }
-      throw new Error('Sede no encontrada en caché local');
-    }
-  },
-
+  // `userEmail` se conserva en la firma; el servidor valida con la sesión.
+  // eslint-disable-next-line no-unused-vars
   async deleteSede(sedeId, userEmail) {
-    const masterAdmin = MASTER_ADMIN_EMAIL;
-    if (!masterAdmin || (userEmail || '').trim().toLowerCase() !== masterAdmin) {
-      throw new Error('Validación de Seguridad: Solo el Master Admin posee privilegios para eliminar sedes.');
-    }
     try {
-      const { error } = await supabase
-        .from('sedes')
-        .delete()
-        .eq('id', sedeId);
-      
-      if (error) throw error;
+      await api.delete(`/sedes/${sedeId}`);
       return true;
     } catch (err) {
+      // Solo el Master Admin puede eliminar: ese rechazo no cae al respaldo local.
+      if (err instanceof ApiError && err.status === 403) throw new Error(err.message);
       console.warn("⚠️ Usando LocalStorage para eliminar sede:", err.message);
       const sedes = await this.getSedes();
       const filtered = sedes.filter(s => s.id !== sedeId);
@@ -1955,218 +1047,34 @@ export const dataService = {
   },
 
   async seedCompleteScenario(adminId) {
-    // ─────────────────────────────────────────────────────────────────────────
-    // LIMPIEZA AUTOMÁTICA
-    // Purga de todos los datos anteriores para evitar conflictos (constraints)
-    // ─────────────────────────────────────────────────────────────────────────
-    await this.purgeAllData();
-
-    const now = new Date();
-    const thisMonthISO = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-    // monthOffset: 0 = mes en curso, 1 = mes pasado, 2 = hace dos meses.
-    // Permite que el Super Admin revise el historial mes a mes.
-    const makeSale = (sellerId, planKey, isAnnual = true, sedeId = 'sede-ec-1', monthOffset = 0) => {
-      const annual = isAnnual;
-      const basePrice = planKey === 'PRO' ? (annual ? 97.00 : 9.00) : (annual ? 179.00 : 17.00);
-      const rate = 0.07;
-      const names = ['Sofia Ruiz','Elena Castro','Maria Silva','Laura Gomez','Ana Torres','Lucia Diaz','Camila Rios','Valeria Perez','Diana Vega','Paula Mora'];
-      const cName = names[Math.floor(Math.random() * names.length)];
-      return {
-        seller_id: sellerId,
-        plan_type: `${planKey} ${annual ? 'ANUAL' : 'MENSUAL'}`,
-        amount: basePrice,
-        commission_earned: basePrice * rate,
-        customer_name: cName,
-        customer_phone: `+593 9${Math.floor(Math.random() * 89999999 + 10000000)}`,
-        customer_email: `${cName.toLowerCase().replace(/\s+/g,'')}${Math.floor(Math.random()*9999)}@gmail.com`,
-        customer_notes: 'Escenario prueba completo.',
-        status: 'COMPLETED',
-        sede_id: sedeId,
-        // En el mes en curso las ventas no pueden ser futuras: se reparten
-        // entre el día 1 y hoy. En meses pasados, cualquier día del 1 al 28.
-        created_at: new Date(
-          now.getFullYear(),
-          now.getMonth() - monthOffset,
-          monthOffset === 0
-            ? Math.floor(Math.random() * now.getDate()) + 1
-            : Math.floor(Math.random() * 28) + 1
-        ).toISOString()
-      };
-    };
-
-    // Helper to process a seller
-    const processSeller = async (name, email, parentId, numMensual, numAnual, rate = 0.07) => {
-      // Create profile first
-      const profile = {
-        full_name: name,
-        email: email,
-        password: 'connexo123',
-        role: ROLES.SELLER,
-        tier: 'PRO',
-        tier_start_date: thisMonthISO,
-        is_certified: true,
-        wallet_balance: 0,
-        parent_id: parentId,
-        sede_asignada: 'sede-ec-1'
-      };
-      
-      const { data: userData, error: userErr } = await supabase.from('profiles').insert([profile]).select().single();
-      if (userErr) throw new Error(`Error creando vendedor ${name}: ` + userErr.message);
-
-      // Generate sales — mes en curso
-      const sales = [];
-      for (let i = 0; i < numMensual; i++) sales.push(makeSale(userData.id, 'PRO', false));
-      for (let i = 0; i < numAnual; i++) sales.push(makeSale(userData.id, i % 2 === 0 ? 'PRO' : 'ULTRA', true));
-
-      // HISTORIAL: los 2 meses anteriores al ~50% del volumen, para que el
-      // Super Admin pueda comparar meses y ver el reinicio mensual de nivel
-      for (let mes = 1; mes <= 2; mes++) {
-        for (let i = 0; i < Math.ceil(numMensual / 2); i++) sales.push(makeSale(userData.id, 'PRO', false, 'sede-ec-1', mes));
-        for (let i = 0; i < Math.ceil(numAnual / 2); i++) sales.push(makeSale(userData.id, i % 2 === 0 ? 'PRO' : 'ULTRA', true, 'sede-ec-1', mes));
-      }
-
-      // Insertar las ventas de ESTE vendedor de inmediato (no en bulk al final):
-      // si el proceso se interrumpe, los vendedores ya creados conservan sus ventas
-      const { error: salesErr } = await supabase.from('sales').insert(sales);
-      if (salesErr) throw new Error(`Error insertando ventas de ${name}: ` + salesErr.message);
-
-      const walletTotal = sales.reduce((a, s) => a + s.commission_earned, 0);
-
-      // Update wallet balance immediately
-      await supabase.from('profiles').update({ wallet_balance: walletTotal }).eq('id', userData.id);
-
-      return { userData, sales };
-    };
-
-    // ── 1. VENDEDOR 1 — VENDEDOR PRO (8 anuales = meta + 6 mensuales = 14) ──
-    const { userData: v1 } = await processSeller('Vendedor 1 — PRO', 'vendedor1.pro@connexo.ec', adminId || null, 6, 8);
-
-    // ── 2. VENDEDOR 2 — VENDEDOR ULTRA (13 anuales = meta + 40 mensuales = 53,
-    //      supera los 50 planes del mes, así que el nivel ULTRA es real) ──────
-    const { userData: v2 } = await processSeller('Vendedor 2 — ULTRA', 'vendedor2.ultra@connexo.ec', adminId || null, 40, 13);
-    // V2 is ULTRA, update tier
-    await supabase.from('profiles').update({ tier: 'ULTRA' }).eq('id', v2.id);
-
-    // ── 3. DISTRIBUIDOR 1 — D1 (3 vendedores × 34 planes = 102 de equipo:
-    //      27 anuales (meta 25) y supera su cuota de 100, sin llegar a D2) ────
-    const d1Profile = {
-      full_name: 'Distribuidor 1',
-      email: 'distribuidor1@connexo.ec',
-      password: 'connexo123',
-      role: ROLES.DISTRIBUTOR,
-      tier: 'D1',
-      tier_start_date: thisMonthISO,
-      is_certified: true,
-      wallet_balance: 0,
-      parent_id: adminId || null,
-      sede_asignada: 'sede-ec-1'
-    };
-    const { data: d1, error: d1Err } = await supabase.from('profiles').insert([d1Profile]).select().single();
-    if (d1Err) throw new Error('Error creando Distribuidor 1: ' + d1Err.message);
-
-    let d1WalletTotal = 0;
-    for (let sv = 1; sv <= 3; sv++) {
-      const { sales } = await processSeller(`Vendedor D1-${sv}`, `vendedor.d1.${sv}@connexo.ec`, d1.id, 25, 9);
-      d1WalletTotal += sales.reduce((a, s) => a + s.amount * 0.12, 0);
-    }
-    await supabase.from('profiles').update({ wallet_balance: d1WalletTotal }).eq('id', d1.id);
-
-    // ── 4. DISTRIBUIDOR 2 — D2 (5 vendedores × 42 planes = 210 de equipo:
-    //      55 anuales (meta 50) y supera los 200 que exige el nivel D2) ───────
-    const d2Profile = {
-      full_name: 'Distribuidor 2',
-      email: 'distribuidor2@connexo.ec',
-      password: 'connexo123',
-      role: ROLES.DISTRIBUTOR,
-      tier: 'D2',
-      tier_start_date: thisMonthISO,
-      is_certified: true,
-      wallet_balance: 0,
-      parent_id: adminId || null,
-      sede_asignada: 'sede-ec-1'
-    };
-    const { data: d2, error: d2Err } = await supabase.from('profiles').insert([d2Profile]).select().single();
-    if (d2Err) throw new Error('Error creando Distribuidor 2: ' + d2Err.message);
-
-    let d2WalletTotal = 0;
-    for (let sv = 1; sv <= 5; sv++) {
-      const { sales } = await processSeller(`Vendedor D2-${sv}`, `vendedor.d2.${sv}@connexo.ec`, d2.id, 31, 11);
-      d2WalletTotal += sales.reduce((a, s) => a + s.amount * 0.15, 0);
-    }
-    await supabase.from('profiles').update({ wallet_balance: d2WalletTotal }).eq('id', d2.id);
-
-    // ── 5. DISTRIBUIDOR 3 — D3 (10 vendedores × 31 planes = 310 de equipo:
-    //      100 anuales (meta 75) y supera los 300 que exige el nivel D3) ──────
-    const d3Profile = {
-      full_name: 'Distribuidor 3',
-      email: 'distribuidor3@connexo.ec',
-      password: 'connexo123',
-      role: ROLES.DISTRIBUTOR,
-      tier: 'D3',
-      tier_start_date: thisMonthISO,
-      is_certified: true,
-      wallet_balance: 0,
-      parent_id: adminId || null,
-      sede_asignada: 'sede-ec-1'
-    };
-    const { data: d3, error: d3Err } = await supabase.from('profiles').insert([d3Profile]).select().single();
-    if (d3Err) throw new Error('Error creando Distribuidor 3: ' + d3Err.message);
-
-    let d3WalletTotal = 0;
-    for (let sv = 1; sv <= 10; sv++) {
-      const { sales } = await processSeller(`Vendedor D3-${sv}`, `vendedor.d3.${sv}@connexo.ec`, d3.id, 21, 10);
-      d3WalletTotal += sales.reduce((a, s) => a + s.amount * 0.18, 0);
-    }
-    await supabase.from('profiles').update({ wallet_balance: d3WalletTotal }).eq('id', d3.id);
-
+    // Purga y siembra el escenario completo en el servidor.
+    const result = await api.post('/admin/seed-scenario', { adminId: adminId || null });
+    await this.purgeLocalCaches();
     _metricsCache.clear();
-    return {
-      vendedor1: v1,
-      vendedor2: v2,
-      distribuidor1: d1,
-      distribuidor2: d2,
-      distribuidor3: d3
-    };
+    return result;
   },
 
-  async registerSedeAdmin(adminData) {
-    try {
-      const newAdmin = {
-        full_name: adminData.full_name,
-        email: adminData.email,
-        password: adminData.password,
-        role: adminData.role || 'DISTRIBUTOR',
-        is_certified: true,
-        wallet_balance: 0,
-        parent_id: null
-      };
-
-      const { data, error } = await supabase
-        .from('profiles')
-        .insert([newAdmin])
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
-    } catch (err) {
-      console.warn("⚠️ Usando LocalStorage para registrar admin de sede:", err.message);
-      const cachedTeam = localStorage.getItem('connexo_team') || '[]';
-      const team = JSON.parse(cachedTeam);
-      const newAdmin = {
-        id: `profile-${Date.now()}`,
-        full_name: adminData.full_name,
-        email: adminData.email,
-        password: adminData.password,
-        role: adminData.role || 'DISTRIBUTOR',
-        is_certified: true,
-        wallet_balance: 0,
-        sede_asignada: adminData.sede_asignada
-      };
-      team.push(newAdmin);
-      safeSetItem('connexo_team', JSON.stringify(team));
-      return newAdmin;
+  /**
+   * Limpia LocalStorage preservando la sesión del admin (y su token),
+   * avatars/insignias, el INVENTARIO/STOCK actual, las SEDES y el contexto de sede.
+   */
+  async purgeLocalCaches() {
+    const keysToPreserve = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && (
+        key === 'connexo_session' ||
+        key === 'connexo_token' ||
+        key === 'connexo_inventory' ||
+        key === 'connexo_sedes' ||
+        key === 'connexo_selected_sede_context' ||
+        key.startsWith('connexo_avatar_') ||
+        key.startsWith('connexo_badges_')
+      )) {
+        keysToPreserve[key] = localStorage.getItem(key);
+      }
     }
-  }
+    localStorage.clear();
+    Object.keys(keysToPreserve).forEach(key => localStorage.setItem(key, keysToPreserve[key]));
+  },
 };

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Bell, BellRing, Check, Smartphone, X, BellOff } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { subscribeToNotifications } from '../../lib/realtime';
 import { dataService } from '../../services/dataService';
 import {
   enablePush, disablePush, ensurePushSubscription, isPushActive,
@@ -97,25 +97,17 @@ export default function NotificationCenter({ userId, onNavigate }) {
       setUnread(data.filter(n => !n.read).length);
     });
 
-    const canal = supabase
-      .channel(`notifications:${userId}`)
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
-        (payload) => {
-          const n = payload.new;
-          setItems(prev => [n, ...prev.filter(p => p.id !== n.id)].slice(0, 40));
-          setUnread(u => u + 1);
-          setToast(n);
-          if (toastRef.current) clearTimeout(toastRef.current);
-          toastRef.current = setTimeout(() => setToast(null), 6500);
-        }
-      )
-      .subscribe();
+    const cancelar = subscribeToNotifications((n) => {
+      setItems(prev => [n, ...prev.filter(p => p.id !== n.id)].slice(0, 40));
+      setUnread(u => u + 1);
+      setToast(n);
+      if (toastRef.current) clearTimeout(toastRef.current);
+      toastRef.current = setTimeout(() => setToast(null), 6500);
+    });
 
     return () => {
       vivo = false;
-      supabase.removeChannel(canal);
+      cancelar();
       if (toastRef.current) clearTimeout(toastRef.current);
     };
   }, [userId]);

@@ -10,7 +10,8 @@ import SaleForm     from './components/sales/SaleForm';
 import { getProfileLabel } from './constants/customerProfiles';
 import Academy      from './components/academy/Academy';
 import InventoryManager from './components/inventory/InventoryManager';
-import { dataService, PLANS, TEST_ACCOUNTS, esErrorDeEsquema } from './services/dataService';
+import { dataService, PLANS, TEST_ACCOUNTS } from './services/dataService';
+import { api, getToken, setToken } from './lib/api';
 import TermsGate     from './components/legal/TermsGate';
 import IncomeNotice  from './components/legal/IncomeNotice';
 import PayoutsPanel  from './components/payouts/PayoutsPanel';
@@ -211,33 +212,32 @@ function App() {
             setIsAuthenticated(true);
             setShowOnboarding(false);
 
-            // Intentar enriquecer los datos desde Supabase en background sin bloquear
+            // Intentar enriquecer los datos desde el backend en background sin bloquear
             try {
-              const { data: freshProfile, error } = await import('./lib/supabase').then(m =>
-                m.supabase.from('profiles').select('*').eq('id', savedUser.id || savedUser.uid).single()
-              );
-              if (!error && freshProfile) {
-                const localAvatar = localStorage.getItem(avatarKey(savedUser.id || savedUser.uid));
-                const updatedUser = {
-                  ...savedUser,
-                  ...freshProfile,
-                  avatar_url: freshProfile.avatar_url || localAvatar || savedUser.avatar_url
-                };
-                setUser(updatedUser);
-                saveSession(updatedUser);
-                refreshData(updatedUser);
-              } else if (error && error.code === 'PGRST116') {
-                console.warn("User session is invalid (deleted from Supabase). Forcing logout.");
+              // Sesiones de antes de la migración no tienen token: se pide entrar de nuevo.
+              if (!getToken()) throw Object.assign(new Error('Sesión sin token'), { status: 401 });
+              const freshProfile = await api.get(`/profiles/${savedUser.id || savedUser.uid}`);
+              const localAvatar = localStorage.getItem(avatarKey(savedUser.id || savedUser.uid));
+              const updatedUser = {
+                ...savedUser,
+                ...freshProfile,
+                avatar_url: freshProfile.avatar_url || localAvatar || savedUser.avatar_url
+              };
+              setUser(updatedUser);
+              saveSession(updatedUser);
+              refreshData(updatedUser);
+            } catch (netErr) {
+              if (netErr?.status === 404 || netErr?.status === 401) {
+                console.warn("User session is invalid (deleted or expired). Forcing logout.");
+                await dataService.logout();
                 clearSession();
                 localStorage.removeItem('connexo_active_tab');
                 setUser(null);
                 setIsAuthenticated(false);
               } else {
+                console.warn("Fetch fresh profile failed, keeping local session active:", netErr);
                 refreshData(savedUser);
               }
-            } catch (netErr) {
-              console.warn("Fetch fresh profile failed, keeping local session active:", netErr);
-              refreshData(savedUser);
             }
           }
         } catch (parseError) {
@@ -402,17 +402,18 @@ function App() {
   const handleEntrarComoPrueba = async (acc) => {
     setIsLoading(true);
     try {
-      const perfil = await dataService.getProfileByEmail(acc.email);
-      if (!perfil) {
+      const res = await dataService.impersonate(acc.email);
+      if (!res) {
         alert(`La cuenta de prueba "${acc.label}" (${acc.email}) todavía no existe.\n\nGenera el escenario con el botón "Sembrar Escenario Completo" y vuelve a intentarlo.`);
         return;
       }
       // Si no se puede guardar el camino de vuelta, no se cambia de cuenta.
-      if (!saveImpersonation(user, perfil.id)) {
+      if (!saveImpersonation(user, res.user.id, getToken())) {
         alert('No se pudo guardar tu sesión para volver (el navegador no tiene espacio). Libera espacio con "Limpiar Caché Local" e inténtalo de nuevo.');
         return;
       }
-      saveSession(perfil);
+      setToken(res.token);
+      saveSession(res.user);
       localStorage.setItem('connexo_active_tab', 'dashboard');
       window.location.reload();
     } catch (err) {
@@ -425,10 +426,12 @@ function App() {
   const handleVolverAlAdmin = () => {
     const imp = loadImpersonation();
     clearImpersonation();
-    if (imp?.admin) {
+    if (imp?.admin && imp.adminToken) {
+      setToken(imp.adminToken);
       saveSession(imp.admin);
       localStorage.setItem('connexo_active_tab', 'profile'); // donde estaban los accesos
     } else {
+      setToken(null);
       clearSession(); // sin sesión guardada de admin: que vuelva a iniciar sesión
     }
     window.location.reload();
@@ -1509,11 +1512,7 @@ function App() {
                         setIsEditingProfile(false);
                         addNotification("Perfil actualizado con éxito", "SUCCESS");
                       } catch (err) {
-                        alert("Error actualizando perfil: " + (
-                          cambioRuc && esErrorDeEsquema(err)
-                            ? 'el RUC aún no se puede guardar porque falta actualizar la base de datos. Avísale al administrador.'
-                            : err.message
-                        ));
+                        alert("Error actualizando perfil: " + err.message);
                       } finally {
                         setIsLoading(false);
                       }

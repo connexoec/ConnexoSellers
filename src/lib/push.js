@@ -1,8 +1,7 @@
-import { supabase } from './supabase';
+import { api } from './api';
 
 // Llave pública VAPID. Es pública por diseño (viaja al navegador). Se deja como
-// fallback hardcodeado para que funcione en Vercel aunque no inyecte las envs,
-// igual que el cliente de Supabase.
+// fallback hardcodeado para que funcione en Vercel aunque no inyecte las envs.
 const VAPID_PUBLIC_KEY =
   import.meta.env?.VITE_VAPID_PUBLIC_KEY ||
   'BFJpgAAVjDr9FR37uKLA3UchVJ_og0Bst2W6Bpv5cPabXtv7yM_qehgqCcPsiU268j2kzj6yYmFwd05x3JaG72Q';
@@ -106,7 +105,7 @@ export async function sendLocalTest() {
 
 /**
  * Garantiza que la suscripción de ESTE dispositivo exista y esté guardada en
- * Supabase, SIN pedir permiso (solo actúa si ya está concedido). Se llama en
+ * el servidor, SIN pedir permiso (solo actúa si ya está concedido). Se llama en
  * cada carga: repara suscripciones perdidas o rotadas.
  */
 export async function ensurePushSubscription(userId) {
@@ -118,7 +117,7 @@ export async function ensurePushSubscription(userId) {
 
 /**
  * Pide permiso (solo si hace falta), crea la suscripción Web Push y la guarda
- * en Supabase. Idempotente: si ya está suscrito, reutiliza o actualiza el
+ * en el backend. Idempotente: si ya está suscrito, reutiliza o actualiza el
  * registro. Devuelve un `reason` descriptivo con la causa real si falla.
  */
 export async function enablePush(userId, opts) {
@@ -143,11 +142,7 @@ export async function enablePush(userId, opts) {
     if (sub && (opts?.force || !subscriptionKeyMatches(sub, appServerKey))) {
       const endpointViejo = sub.endpoint;
       try { await sub.unsubscribe(); } catch { /* ignore */ }
-      await supabase
-        .from('push_subscriptions')
-        .delete()
-        .eq('user_id', userId)
-        .eq('endpoint', endpointViejo);
+      await api.delete('/push-subscriptions', { endpoint: endpointViejo, userId }).catch(() => {});
       sub = null;
     }
 
@@ -159,19 +154,19 @@ export async function enablePush(userId, opts) {
     }
 
     const json = sub.toJSON();
-    const { error } = await supabase.from('push_subscriptions').upsert(
-      {
+    try {
+      // Único por (usuario, dispositivo): varias cuentas pueden compartir el
+      // mismo teléfono y cada una conserva su propia suscripción.
+      await api.put('/push-subscriptions', {
         user_id: userId,
         endpoint: sub.endpoint,
         p256dh: json.keys?.p256dh,
         auth: json.keys?.auth,
         user_agent: navigator.userAgent,
-      },
-      // Único por (usuario, dispositivo): varias cuentas pueden compartir el
-      // mismo teléfono y cada una conserva su propia suscripción.
-      { onConflict: 'user_id,endpoint' },
-    );
-    if (error) return { ok: false, reason: 'db: ' + error.message };
+      });
+    } catch (error) {
+      return { ok: false, reason: 'db: ' + error.message };
+    }
 
     return { ok: true };
   } catch (e) {
@@ -197,9 +192,7 @@ export async function disablePush(userId) {
     if (!sub) return { ok: true };
     const endpoint = sub.endpoint;
     try { await sub.unsubscribe(); } catch { /* ignore */ }
-    let query = supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
-    if (userId) query = query.eq('user_id', userId);
-    await query;
+    await api.delete('/push-subscriptions', { endpoint, userId: userId || undefined });
     return { ok: true };
   } catch (e) {
     return { ok: false, reason: (e?.name ? e.name + ': ' : '') + (e?.message || String(e)) };
@@ -214,13 +207,8 @@ export async function isPushActive(userId) {
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
     if (!sub) return false;
-    const { data } = await supabase
-      .from('push_subscriptions')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('endpoint', sub.endpoint)
-      .maybeSingle();
-    return !!data;
+    const { exists } = await api.get('/push-subscriptions/exists', { userId, endpoint: sub.endpoint });
+    return !!exists;
   } catch {
     return false;
   }
