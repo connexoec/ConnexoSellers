@@ -42,3 +42,32 @@ export function loadSession() {
 export function clearSession() {
   localStorage.removeItem(SESSION_KEY);
 }
+
+// ─── Modo prueba ─────────────────────────────────────────────────────────────
+// El Super Admin puede "entrar como" una cuenta de prueba (V1, V2, Dist. 1-3).
+// Para poder volver sin reescribir la contraseña, su sesión se guarda aparte,
+// junto con el id de la cuenta que está viendo. El banner de "Volver al Super
+// Admin" solo aparece si la sesión activa es esa cuenta (así una clave vieja
+// que quedara en el navegador no muestra el banner por error).
+export const IMPERSONATION_KEY = 'connexo_impersonation';
+
+// Devuelve false si no se pudo guardar: en ese caso NO se debe cambiar de
+// cuenta, porque no habría forma de volver.
+export function saveImpersonation(admin, asId) {
+  if (!admin || !asId) return false;
+  const { avatar_url, ...sinFoto } = admin;
+  return safeSetItem(IMPERSONATION_KEY, JSON.stringify({ admin: sinFoto, asId }));
+}
+
+export function loadImpersonation() {
+  try {
+    const raw = localStorage.getItem(IMPERSONATION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearImpersonation() {
+  localStorage.removeItem(IMPERSONATION_KEY);
+}

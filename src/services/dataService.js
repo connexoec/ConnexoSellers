@@ -64,6 +64,17 @@ export function esErrorDeEsquema(err) {
   return /42703|42p01|pgrst204|pgrst205|schema cache|does not exist|could not find/.test(txt);
 }
 
+// Cuentas de prueba que crea `seedCompleteScenario`. ⚠️ Los correos deben ser
+// EXACTAMENTE los de esa función: si se cambian allí, cambiarlos aquí.
+// Las usa el panel del Super Admin (Perfil → "Accesos Rápidos de Prueba").
+export const TEST_ACCOUNTS = [
+  { label: 'V1 (PRO)',   email: 'vendedor1.pro@connexo.ec' },
+  { label: 'V2 (ULTRA)', email: 'vendedor2.ultra@connexo.ec' },
+  { label: 'Dist. 1',    email: 'distribuidor1@connexo.ec' },
+  { label: 'Dist. 2',    email: 'distribuidor2@connexo.ec' },
+  { label: 'Dist. 3',    email: 'distribuidor3@connexo.ec' }
+];
+
 export const ROLES = {
   SUPER_ADMIN: 'SUPER_ADMIN',
   DISTRIBUTOR: 'DISTRIBUTOR',
@@ -994,6 +1005,19 @@ export const dataService = {
       }
       return null;
     }
+  },
+
+  // Perfil completo por correo, sin comprobar contraseña. Lo usa el Super Admin
+  // para "entrar como" una cuenta de prueba. Devuelve null si no existe.
+  async getProfileByEmail(rawEmail) {
+    const email = (rawEmail || '').trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('email', email)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data;
   },
 
   async certifyUser(userId) {
