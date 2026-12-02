@@ -10,7 +10,7 @@ const MASTER_ADMIN_EMAIL = (import.meta.env.VITE_MASTER_ADMIN || '').trim().toLo
 
 export const PLANS = {
   PRO:   { id: 'PRO',   price: 97.00,  label: 'Plan PRO' },
-  ULTRA: { id: 'ULTRA', price: 197.00, label: 'Plan ULTRA' },
+  ULTRA: { id: 'ULTRA', price: 179.00, label: 'Plan ULTRA' },
   CONNECTA: { id: 'CONNECTA', price: 0.00, label: 'Plan Connecta' }
 };
 
@@ -63,6 +63,17 @@ export function esErrorDeEsquema(err) {
   const txt = `${err?.code || ''} ${err?.message || ''}`.toLowerCase();
   return /42703|42p01|pgrst204|pgrst205|schema cache|does not exist|could not find/.test(txt);
 }
+
+// Cuentas de prueba que crea `seedCompleteScenario`. ⚠️ Los correos deben ser
+// EXACTAMENTE los de esa función: si se cambian allí, cambiarlos aquí.
+// Las usa el panel del Super Admin (Perfil → "Accesos Rápidos de Prueba").
+export const TEST_ACCOUNTS = [
+  { label: 'V1 (PRO)',   email: 'vendedor1.pro@connexo.ec' },
+  { label: 'V2 (ULTRA)', email: 'vendedor2.ultra@connexo.ec' },
+  { label: 'Dist. 1',    email: 'distribuidor1@connexo.ec' },
+  { label: 'Dist. 2',    email: 'distribuidor2@connexo.ec' },
+  { label: 'Dist. 3',    email: 'distribuidor3@connexo.ec' }
+];
 
 export const ROLES = {
   SUPER_ADMIN: 'SUPER_ADMIN',
@@ -406,7 +417,7 @@ export const dataService = {
     if (planKey === 'PRO') {
       basePrice = isMonthly ? 9.00 : 97.00;
     } else if (planKey === 'ULTRA') {
-      basePrice = isMonthly ? 17.00 : 197.00;
+      basePrice = isMonthly ? 17.00 : 179.00;
     } else if (planKey === 'CONNECTA') {
       basePrice = 0.00;
     }
@@ -994,6 +1005,19 @@ export const dataService = {
       }
       return null;
     }
+  },
+
+  // Perfil completo por correo, sin comprobar contraseña. Lo usa el Super Admin
+  // para "entrar como" una cuenta de prueba. Devuelve null si no existe.
+  async getProfileByEmail(rawEmail) {
+    const email = (rawEmail || '').trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('email', email)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data;
   },
 
   async certifyUser(userId) {
@@ -1789,7 +1813,7 @@ export const dataService = {
       for (let j = 1; j <= 40; j++) {
         const isProPlan = Math.random() > 0.4; // 60% PRO, 40% ULTRA
         const planKey = isProPlan ? 'PRO' : 'ULTRA';
-        const basePrice = isProPlan ? 97.00 : 197.00; // Suscripción anual
+        const basePrice = isProPlan ? 97.00 : 179.00; // Suscripción anual
         const rate = 0.07; // Vendedor PRO rate = 7%
         const commission = basePrice * rate;
         totalSellerWallet += commission;
@@ -1944,7 +1968,7 @@ export const dataService = {
     // Permite que el Super Admin revise el historial mes a mes.
     const makeSale = (sellerId, planKey, isAnnual = true, sedeId = 'sede-ec-1', monthOffset = 0) => {
       const annual = isAnnual;
-      const basePrice = planKey === 'PRO' ? (annual ? 97.00 : 9.00) : (annual ? 197.00 : 17.00);
+      const basePrice = planKey === 'PRO' ? (annual ? 97.00 : 9.00) : (annual ? 179.00 : 17.00);
       const rate = 0.07;
       const names = ['Sofia Ruiz','Elena Castro','Maria Silva','Laura Gomez','Ana Torres','Lucia Diaz','Camila Rios','Valeria Perez','Diana Vega','Paula Mora'];
       const cName = names[Math.floor(Math.random() * names.length)];

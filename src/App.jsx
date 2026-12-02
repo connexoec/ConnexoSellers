@@ -10,14 +10,14 @@ import SaleForm     from './components/sales/SaleForm';
 import { getProfileLabel } from './constants/customerProfiles';
 import Academy      from './components/academy/Academy';
 import InventoryManager from './components/inventory/InventoryManager';
-import { dataService, PLANS, esErrorDeEsquema } from './services/dataService';
+import { dataService, PLANS, TEST_ACCOUNTS, esErrorDeEsquema } from './services/dataService';
 import TermsGate     from './components/legal/TermsGate';
 import IncomeNotice  from './components/legal/IncomeNotice';
 import PayoutsPanel  from './components/payouts/PayoutsPanel';
 import { TERMS_VERSION, hasAcceptedTerms, normalizeRuc, validateRuc, formatDate } from './constants/legal';
 import BadgeGrid, { BADGES_INFO } from './components/badges/BadgeGrid';
 import { evaluarInsigniasAutomaticas } from './lib/badges';
-import { SESSION_KEY, saveSession, loadSession, clearSession, safeSetItem, avatarKey } from './lib/storage';
+import { SESSION_KEY, saveSession, loadSession, clearSession, safeSetItem, avatarKey, saveImpersonation, loadImpersonation, clearImpersonation } from './lib/storage';
 import { compressImage } from './lib/image';
 import { exportClientesXLSX } from './lib/exportClientes';
 import { exportReporteGlobalXLSX } from './lib/exportReporteGlobal';
@@ -51,6 +51,9 @@ function App() {
   const [expandedSaleId,  setExpandedSaleId]  = useState(null);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [showProfileSettings, setShowProfileSettings] = useState(false);
+  // Modo prueba: el Super Admin "entró como" una cuenta de prueba. Guarda su
+  // propia sesión (para volver) y el id de la cuenta que está viendo.
+  const [modoPrueba,      setModoPrueba]      = useState(() => loadImpersonation());
   const [editedName,      setEditedName]      = useState('');
   const [editedEmail,     setEditedEmail]     = useState('');
   const [editedRuc,       setEditedRuc]       = useState('');
@@ -368,6 +371,8 @@ function App() {
     setIsLoading(true);
     try {
       const userData = await dataService.login(email, password, selectedRole);
+      clearImpersonation(); // un login nuevo nunca arrastra el modo prueba
+      setModoPrueba(null);
       saveSession(userData);
       setUser(userData);
       setIsAuthenticated(true);
@@ -383,7 +388,48 @@ function App() {
 
   // Vendedores y distribuidores deben aceptar los términos de colaboración
   // (con fecha) antes de usar la app. El Super Admin es la empresa: no aplica.
-  const needsTerms = isAuthenticated && !!user && user.role !== 'SUPER_ADMIN' && !hasAcceptedTerms(user);
+  // En modo prueba tampoco se pide: el Super Admin no puede aceptar los términos
+  // en nombre de otra persona.
+  const viendoComoPrueba = !!modoPrueba && !!user && (user.id || user.uid) === modoPrueba.asId;
+  const needsTerms = isAuthenticated && !!user && user.role !== 'SUPER_ADMIN' && !viendoComoPrueba && !hasAcceptedTerms(user);
+
+  // Super Admin → entra como una cuenta de prueba. Se recarga la página para
+  // que TODO el estado (ventas, equipo, métricas, pestaña) parta limpio de esa
+  // cuenta, igual que si hubiera iniciado sesión con ella.
+  const handleEntrarComoPrueba = async (acc) => {
+    setIsLoading(true);
+    try {
+      const perfil = await dataService.getProfileByEmail(acc.email);
+      if (!perfil) {
+        alert(`La cuenta de prueba "${acc.label}" (${acc.email}) todavía no existe.\n\nGenera el escenario con el botón "Sembrar Escenario Completo" y vuelve a intentarlo.`);
+        return;
+      }
+      // Si no se puede guardar el camino de vuelta, no se cambia de cuenta.
+      if (!saveImpersonation(user, perfil.id)) {
+        alert('No se pudo guardar tu sesión para volver (el navegador no tiene espacio). Libera espacio con "Limpiar Caché Local" e inténtalo de nuevo.');
+        return;
+      }
+      saveSession(perfil);
+      localStorage.setItem('connexo_active_tab', 'dashboard');
+      window.location.reload();
+    } catch (err) {
+      alert(`No se pudo entrar como "${acc.label}": ${err.message}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleVolverAlAdmin = () => {
+    const imp = loadImpersonation();
+    clearImpersonation();
+    if (imp?.admin) {
+      saveSession(imp.admin);
+      localStorage.setItem('connexo_active_tab', 'profile'); // donde estaban los accesos
+    } else {
+      clearSession(); // sin sesión guardada de admin: que vuelva a iniciar sesión
+    }
+    window.location.reload();
+  };
 
   const handleAcceptTerms = async () => {
     const uid = user.id || user.uid;
@@ -403,6 +449,8 @@ function App() {
   const handleLogout = async () => {
     await dataService.logout();
     clearSession(); // 🗑️ Limpiar sesión guardada
+    clearImpersonation();
+    setModoPrueba(null);
     localStorage.removeItem('connexo_active_tab'); // 🗑️ Limpiar pestaña guardada
     setIsAuthenticated(false);
     setUser(null);
@@ -1282,7 +1330,7 @@ function App() {
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <p style={{ fontSize: '0.6rem', opacity: 0.5, textTransform: 'uppercase' }}>Precio</p>
-                  <h3 style={{ margin: 0, color: 'var(--tier-ultra)', fontSize: '1.4rem' }}>$197</h3>
+                  <h3 style={{ margin: 0, color: 'var(--tier-ultra)', fontSize: '1.4rem' }}>$179</h3>
                 </div>
               </div>
             </div>
@@ -1692,6 +1740,7 @@ function App() {
                 <button 
                   onClick={() => {
                     localStorage.removeItem('connexo_session');
+                    clearImpersonation();
                     window.location.reload();
                   }}
                   className="btn glass" 
@@ -1746,6 +1795,36 @@ function App() {
                   🧪 Sembrar Escenario Completo (V1+V2+D1+D2+D3)
                 </button>
               </div>
+
+              {/* Accesos rápidos: entrar como una cuenta de prueba sin pasar por el login */}
+              <div style={{ borderTop: '1px solid var(--line)', marginTop: '1.4rem', paddingTop: '1.2rem' }}>
+                <h4 style={{ margin: '0 0 10px', color: 'white', fontSize: '0.95rem' }}>Accesos Rápidos de Prueba</h4>
+                <p style={{ fontSize: '0.75rem', opacity: 0.6, lineHeight: '1.4', margin: '0 0 1rem' }}>
+                  Entra como una cuenta de prueba para ver la app tal como la ve esa persona. Arriba aparece un botón para volver al Super Admin.
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                  {TEST_ACCOUNTS.map(acc => {
+                    const existe = team.some(p => (p.email || '').trim().toLowerCase() === acc.email);
+                    return (
+                      <button
+                        key={acc.email}
+                        onClick={() => handleEntrarComoPrueba(acc)}
+                        className="btn glass"
+                        title={existe ? `Entrar como ${acc.email}` : 'Esta cuenta aún no existe: siembra el escenario'}
+                        style={{ padding: '6px 12px', fontSize: '0.7rem', borderRadius: '100px', opacity: existe ? 1 : 0.5 }}
+                      >
+                        <span style={{ color: existe ? 'var(--success)' : 'var(--text-secondary)', marginRight: '6px' }}>{existe ? '●' : '○'}</span>
+                        {acc.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {!TEST_ACCOUNTS.some(acc => team.some(p => (p.email || '').trim().toLowerCase() === acc.email)) && (
+                  <p style={{ fontSize: '0.7rem', color: 'var(--accent)', lineHeight: '1.4', margin: '0.9rem 0 0' }}>
+                    Todavía no existen cuentas de prueba. Genera el escenario con el botón verde de arriba y se activan.
+                  </p>
+                )}
+              </div>
             </div>
           )}
         </motion.div>
@@ -1771,6 +1850,29 @@ function App() {
         <Onboarding key="onboarding" user={user} onComplete={() => setShowOnboarding(false)} />
       ) : (
         <motion.div key="app" initial={{ opacity: 0 }} animate={{ opacity: 1 }} style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh' }}>
+          {viendoComoPrueba && (
+            <div
+              role="status"
+              style={{
+                position: 'sticky', top: 0, zIndex: 3500,
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+                padding: '8px 14px',
+                background: 'rgba(255,122,26,0.14)', borderBottom: '1px solid var(--accent)',
+                backdropFilter: 'blur(10px)'
+              }}
+            >
+              <span style={{ fontSize: '0.7rem', lineHeight: 1.3 }}>
+                🧪 <strong>Modo prueba</strong> — viendo como {user?.full_name || user?.email}
+              </span>
+              <button
+                onClick={handleVolverAlAdmin}
+                className="btn btn-primary"
+                style={{ padding: '6px 12px', fontSize: '0.65rem', whiteSpace: 'nowrap', height: 'auto' }}
+              >
+                ↩ Volver al Super Admin
+              </button>
+            </div>
+          )}
           <Header
             user={{ name: user?.full_name, ...user }}
             onNavigate={(tab) => setActiveTab(tab)}
