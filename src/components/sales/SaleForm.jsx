@@ -35,7 +35,12 @@ const SaleForm = ({ plan, onConfirm, onCancel }) => {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    onConfirm({ ...customer, profileType }, billingCycle);
+    // El correo es obligatorio: en él se activa la plantilla del cliente.
+    // `required` + type="email" ya lo exige en el navegador; esto es el
+    // seguro por si el atributo se pierde o llega solo espacios.
+    const email = customer.email.trim();
+    if (!email) return;
+    onConfirm({ ...customer, email, profileType }, billingCycle);
   };
 
   return createPortal(
@@ -184,17 +189,24 @@ const SaleForm = ({ plan, onConfirm, onCancel }) => {
             />
           </div>
 
-          {/* Email */}
-          <div style={{ position: 'relative' }}>
-            <Mail size={16} style={iconStyle} />
-            <input
-              type="email"
-              placeholder="Correo electrónico (opcional)"
-              aria-label="Email del cliente"
-              value={customer.email}
-              onChange={set('email')}
-              style={inputStyle}
-            />
+          {/* Email — obligatorio: ahí se activa la plantilla del cliente */}
+          <div>
+            <div style={{ position: 'relative' }}>
+              <Mail size={16} style={iconStyle} />
+              <input
+                required
+                type="email"
+                autoComplete="off"
+                placeholder="Correo electrónico del cliente *"
+                aria-label="Email del cliente"
+                value={customer.email}
+                onChange={set('email')}
+                style={inputStyle}
+              />
+            </div>
+            <p style={{ margin: '5px 0 0 2px', fontSize: '0.6rem', opacity: 0.5 }}>
+              En este correo se activa la plantilla del cliente.
+            </p>
           </div>
 
           {/* Notas */}

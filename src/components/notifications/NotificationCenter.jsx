@@ -521,7 +521,11 @@ export default function NotificationCenter({ userId, onNavigate }) {
               transition={{ type: 'spring', stiffness: 320, damping: 26 }}
               className="glass"
               style={{
-                position: 'fixed', top: 14, left: '50%', transform: 'translateX(-50%)',
+                // Centrado SIN `transform`: framer-motion anima y/scale y PISA el
+                // `transform` del estilo, así que `left:50% + translateX(-50%)`
+                // perdía el desplazamiento y el aviso salía cortado por la derecha.
+                position: 'fixed', top: 'calc(env(safe-area-inset-top, 0px) + 14px)',
+                left: 0, right: 0, margin: '0 auto',
                 width: 'min(420px, 92vw)', zIndex: 5000, borderRadius: 14, padding: '11px 13px',
                 display: 'flex', gap: 11, alignItems: 'flex-start', cursor: 'pointer',
                 border: `1px solid ${tipoDe(toast.type).color}66`,

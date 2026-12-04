@@ -16,6 +16,8 @@ import IncomeNotice  from './components/legal/IncomeNotice';
 import PayoutsPanel  from './components/payouts/PayoutsPanel';
 import { TERMS_VERSION, hasAcceptedTerms, normalizeRuc, validateRuc, formatDate } from './constants/legal';
 import BadgeGrid, { BADGES_INFO } from './components/badges/BadgeGrid';
+import ProfileCard from './components/profile/ProfileCard';
+import { Pencil, KeyRound, Trash2, LogOut, TriangleAlert } from 'lucide-react';
 import { evaluarInsigniasAutomaticas } from './lib/badges';
 import { SESSION_KEY, saveSession, loadSession, clearSession, safeSetItem, avatarKey, saveImpersonation, loadImpersonation, clearImpersonation } from './lib/storage';
 import { compressImage } from './lib/image';
@@ -168,10 +170,11 @@ function App() {
 
   // ── Nivel: cuota del mes y objetivo del siguiente rango ───────────────
   // FUENTE ÚNICA para la barra de progreso, el objetivo de rango y la
-  // tarjeta de ventas: así los tres números no pueden divergir.
-  //   cuota    = planes que exige el nivel actual (tabla de niveles)
+  // tarjeta de ventas: así los números no pueden divergir.
+  //   cuota    = planes que exige el nivel actual (tabla de niveles). Es el
+  //              tope de la barra y el de la tarjeta de ventas.
   //   objetivo = planes para ascender al siguiente nivel (o la propia cuota
-  //              si ya está en el máximo)
+  //              si ya está en el máximo). Solo lo usa "Objetivo de Rango".
   const NIVELES = {
     'VENDEDOR PRO':   { cuota: 31,  siguiente: 'ULTRA',          objetivo: 50  },
     'VENDEDOR ULTRA': { cuota: 50,  siguiente: null,             objetivo: 50  },
@@ -727,12 +730,7 @@ function App() {
             >
               📊 Excel
             </button>
-          ) : (
-            <div style={{ textAlign: 'right' }}>
-               <p style={{ fontSize: '0.55rem', opacity: 0.5, textTransform: 'uppercase', margin: 0 }}>FACTURADO HISTÓRICO</p>
-               <p style={{ fontSize: '0.9rem', color: 'var(--accent)', fontWeight: 700, margin: 0 }}>${sales.reduce((a, s) => a + (s.amount || 0), 0).toFixed(2)}</p>
-            </div>
-          )}
+          ) : null /* El vendedor NO ve lo facturado: esa cifra es solo de Super Admin y Distribuidor */}
         </div>
 
         {/* Mientras llega el resto del histórico, se avisa: si no, parecería
@@ -831,14 +829,18 @@ function App() {
             const paginatedSales = filteredSales.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
             const resumen = resumenHistorial;
 
+            // FACTURADO lo ven el Super Admin y el Distribuidor (Actividad de
+            // Ventas); el vendedor no. Sin esa columna la tarjeta pasa a 3.
+            const kpisResumen = [
+              { l: 'PLANES',     v: resumen.total },
+              { l: 'ANUALES',    v: resumen.anuales },
+              user?.role !== 'SELLER' && { l: 'FACTURADO', v: `$${resumen.facturado.toFixed(0)}` },
+              { l: 'COMISIONES', v: `$${resumen.comisiones.toFixed(0)}` }
+            ].filter(Boolean);
+
             const resumenCard = (
-              <div className="card glass" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '4px', borderLeft: '3px solid var(--accent)' }}>
-                {[
-                  { l: 'PLANES',     v: resumen.total },
-                  { l: 'ANUALES',    v: resumen.anuales },
-                  { l: 'FACTURADO',  v: `$${resumen.facturado.toFixed(0)}` },
-                  { l: 'COMISIONES', v: `$${resumen.comisiones.toFixed(0)}` }
-                ].map(item => (
+              <div className="card glass" style={{ display: 'grid', gridTemplateColumns: `repeat(${kpisResumen.length}, 1fr)`, gap: '8px', marginBottom: '4px', borderLeft: '3px solid var(--accent)' }}>
+                {kpisResumen.map(item => (
                   <div key={item.l} style={{ textAlign: 'center' }}>
                     <p style={{ fontSize: '0.45rem', opacity: 0.5, letterSpacing: '1px', margin: 0 }}>{item.l}</p>
                     <p style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--accent)', margin: '2px 0 0' }}>{item.v}</p>
@@ -1143,17 +1145,19 @@ function App() {
               <p className="eyebrow" style={{ marginBottom: '8px' }}>Estatus de agente</p>
               <h2 style={{ color: 'var(--accent)', margin: '0', fontSize: '1.4rem', textShadow: '0 0 10px var(--accent-glow)' }}>{metrics.level}</h2>
               
-              {/* Progreso de Nivel (Dinámico) — mide contra el objetivo del
-                  siguiente rango; si ya es el máximo, contra su propia cuota */}
+              {/* Progreso de Nivel (Dinámico) — mide contra la CUOTA mensual del
+                  nivel actual (PRO 31, ULTRA 50, D1 100, D2 200, D3 300): es lo
+                  que la persona completa cada mes. El salto al siguiente rango
+                  va aparte, en "Objetivo de Rango". */}
               {(() => {
-                const target = nivelInfo.objetivo;
+                const target = nivelInfo.cuota;
                 const percent = Math.min((planesMes / target) * 100, 100).toFixed(0);
 
                 return (
                   <div style={{ margin: '20px 0' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
                       <p style={{ fontSize: '0.65rem', opacity: 0.8 }}>
-                        {nivelInfo.siguiente ? `Progreso a ${nivelInfo.siguiente} (este mes)` : 'Cuota del nivel (este mes)'}
+                        Cuota del nivel (este mes)
                       </p>
                       <p style={{ fontSize: '0.65rem', color: 'var(--accent)', fontWeight: 600 }}>{planesMes} / {target} ({percent}%)</p>
                     </div>
@@ -1187,7 +1191,7 @@ function App() {
                     // Todavía hay un rango por encima
                     if (nivelInfo.siguiente) {
                       return faltan > 0
-                        ? <p style={{ fontSize: '0.75rem', color: 'var(--accent)', margin: 0, fontWeight: 600 }}>Próximo: {nivelInfo.siguiente} — {nivelInfo.objetivo} {unidad} (Faltan {faltan})</p>
+                        ? <p style={{ fontSize: '0.75rem', color: 'var(--accent)', margin: 0, fontWeight: 600 }}>Próximo: {nivelInfo.siguiente}</p>
                         : <p style={{ fontSize: '0.75rem', color: 'var(--success)', margin: 0, fontWeight: 700 }}>Objetivo cumplido: subes a {nivelInfo.siguiente}</p>;
                     }
 
@@ -1397,44 +1401,8 @@ function App() {
 
       case 'profile': return (
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="slide-up" style={{ padding: '2rem 1.5rem 100px', fontFamily: 'var(--font-main)', textAlign: 'center', position: 'relative' }}>
-          {/* Botón de Configuración (Tuerca Dorada) */}
-          <div style={{ position: 'absolute', top: '2rem', right: '1.5rem', zIndex: 10 }}>
-            <button 
-              onClick={() => setShowProfileSettings(!showProfileSettings)}
-              className="btn-circle glass"
-              title="Ajustes de Perfil"
-              style={{ 
-                width: '38px', height: '38px', borderRadius: '50%', border: '1px solid var(--accent-glow)', 
-                background: showProfileSettings ? 'rgba(255,102,0,0.2)' : 'rgba(0,0,0,0.3)', 
-                color: 'var(--accent)', fontSize: '1.2rem', display: 'flex', alignItems: 'center', justifyContent: 'center', 
-                cursor: 'pointer', transition: 'all 0.3s ease', boxShadow: '0 0 10px rgba(255,102,0,0.1)'
-              }}
-            >
-              ⚙️
-            </button>
-          </div>
-          <div 
-            onClick={() => document.getElementById('avatar-upload-input').click()}
-            style={{ position: 'relative', width: 100, height: 100, margin: '0 auto 1.5rem', cursor: 'pointer' }}
-            title="Haga clic para subir foto de perfil"
-          >
-            <div style={{ position: 'absolute', inset: -5, borderRadius: '50%', background: 'var(--accent)', opacity: 0.2, filter: 'blur(10px)' }} />
-            <div style={{ 
-              position: 'relative', width: '100%', height: '100%', borderRadius: '50%', 
-              background: user?.avatar_url ? `url(${user.avatar_url}) center/cover no-repeat` : 'linear-gradient(135deg, var(--accent) 0%, var(--accent-dark) 100%)', 
-              display: 'flex', alignItems: 'center', justifyContent: 'center', 
-              fontSize: user?.avatar_url ? '0' : '2.5rem', fontWeight: 900, color: 'var(--bg-primary)', 
-              boxShadow: '0 0 20px var(--accent-glow)', overflow: 'hidden' 
-            }}>
-              {!user?.avatar_url && (user?.full_name || 'U').charAt(0).toUpperCase()}
-            </div>
-            {/* Floating Camera Badge */}
-            <div style={{
-              position: 'absolute', bottom: 0, right: 0, background: 'var(--accent)', borderRadius: '50%', width: 28, height: 28,
-              display: 'flex', alignItems: 'center', justifyContent: 'center', border: '2px solid var(--bg-primary)', boxShadow: '0 2px 8px rgba(0,0,0,0.4)', fontSize: '0.8rem'
-            }}>
-              <span style={{ fontWeight: 'bold' }}>+</span>
-            </div>
+          {/* Tarjeta de identidad: foto, nombre, nivel y datos de la cuenta.
+              (Solo presentación: subir foto, editar y ajustes siguen aquí.) */}
             <input 
               id="avatar-upload-input"
               type="file" 
@@ -1464,10 +1432,26 @@ function App() {
                 }
               }}
             />
-          </div>
-          
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', margin: '1rem 0 0' }}>
-            {isEditingProfile ? (
+          <ProfileCard
+            user={user}
+            level={metrics.level}
+            sedeLabel={(() => {
+              if (user?.role !== 'DISTRIBUTOR') return null;
+              const validSede = user?.sede_asignada && user.sede_asignada !== 'null' && user.sede_asignada !== 'GLOBAL' && (
+                sedes.find(s => s.id === user.sede_asignada) ||
+                user.sede_asignada === 'sede-ve-1' ||
+                user.sede_asignada === 'sede-ec-1'
+              );
+              if (!validSede) return null;
+              return sedes.find(s => s.id === user.sede_asignada)?.pais || (user.sede_asignada === 'sede-ve-1' ? 'VENEZUELA' : 'ECUADOR');
+            })()}
+            parentDistributorName={user?.role === 'SELLER' ? parentDistributorName : null}
+            termsDate={user?.terms_accepted_at ? formatDate(user.terms_accepted_at) : null}
+            settingsOpen={showProfileSettings}
+            onToggleSettings={() => setShowProfileSettings(!showProfileSettings)}
+            onAvatarClick={() => document.getElementById('avatar-upload-input').click()}
+            editing={isEditingProfile}
+            editForm={(
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '300px', margin: '0 auto' }}>
                 <input 
                   type="text" 
@@ -1553,59 +1537,8 @@ function App() {
                   </button>
                 </div>
               </div>
-            ) : (
-              <>
-                <h2 style={{ textTransform: 'uppercase', fontSize: '1.4rem', fontFamily: 'var(--font-heading)', letterSpacing: '2px', margin: 0 }}>{user?.full_name}</h2>
-                {user?.role !== 'DISTRIBUTOR' && (
-                  <p style={{ fontSize: '0.8rem', opacity: 0.5, marginTop: '4px', marginBottom: '8px' }}>{user?.email}</p>
-                )}
-                {(() => {
-                  if (user?.role !== 'DISTRIBUTOR') return null;
-                  const validSede = user?.sede_asignada && user.sede_asignada !== 'null' && user.sede_asignada !== 'GLOBAL' && (
-                    sedes.find(s => s.id === user.sede_asignada) || 
-                    user.sede_asignada === 'sede-ve-1' || 
-                    user.sede_asignada === 'sede-ec-1'
-                  );
-                  if (validSede) {
-                    const sedeName = sedes.find(s => s.id === user.sede_asignada)?.pais || (user.sede_asignada === 'sede-ve-1' ? 'VENEZUELA' : 'ECUADOR');
-                    return (
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', margin: '4px auto 12px', padding: '6px 16px', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '100px' }}>
-                        <div style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--success)', boxShadow: '0 0 10px var(--success)' }} />
-                        <p style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.8)', fontWeight: 600, margin: 0, textTransform: 'uppercase', letterSpacing: '2px' }}>
-                          SEDE OFICIAL: <span style={{ color: 'white', fontWeight: 700 }}>{sedeName}</span>
-                        </p>
-                      </div>
-                    );
-                  }
-                  return (
-                    <p style={{ fontSize: '0.7rem', opacity: 0.4, marginTop: '4px', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '1px' }}>DISTRIBUIDOR</p>
-                  );
-                })()}
-                {user?.role === 'SELLER' && parentDistributorName && (
-                  <div style={{ display: 'inline-block', margin: '4px auto 12px', padding: '4px 12px', background: 'rgba(255,102,0,0.1)', border: '1px solid var(--accent)', borderRadius: '100px' }}>
-                    <p style={{ fontSize: '0.7rem', color: 'var(--accent)', fontWeight: 'bold', margin: 0, textTransform: 'uppercase', letterSpacing: '1px' }}>
-                      Red de Distribución: {parentDistributorName}
-                    </p>
-                  </div>
-                )}
-                {user?.role !== 'SUPER_ADMIN' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', margin: '2px 0 6px' }}>
-                    <p style={{ fontSize: '0.68rem', margin: 0, color: user?.ruc ? 'var(--text-secondary)' : '#f59e0b' }}>
-                      {user?.ruc ? `RUC ${user.ruc}` : '⚠️ Sin RUC: agrégalo en "Editar Perfil" para poder facturar tus pagos'}
-                    </p>
-                    {user?.terms_accepted_at && (
-                      <p style={{ fontSize: '0.6rem', margin: 0, opacity: 0.5 }}>
-                        Términos aceptados el {formatDate(user.terms_accepted_at)}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </>
             )}
-          </div>
-          <div className="pulse-glow" style={{ display: 'inline-block', padding: '4px 16px', background: 'rgba(255,122,26,0.12)', borderRadius: '100px', border: '1px solid var(--accent-glow)', marginTop: '8px', marginBottom: '12px' }}>
-            <p style={{ color: 'var(--accent-light)', fontWeight: 700, margin: 0, fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '1px' }}>{metrics.level}</p>
-          </div>
+          />
 
           {/* Panel de Configuración Oculto (Tuerca Dorada) */}
           {showProfileSettings && (
@@ -1633,7 +1566,7 @@ function App() {
                   className="btn glass" 
                   style={{ fontSize: '0.7rem', padding: '10px', height: 'auto', width: '100%', justifyContent: 'flex-start', gap: '8px' }}
                 >
-                  📝 Editar Perfil
+                  <Pencil size={15} strokeWidth={1.8} /> Editar Perfil
                 </button>
                 
                 <button 
@@ -1665,7 +1598,7 @@ function App() {
                   className="btn glass"
                   style={{ fontSize: '0.7rem', padding: '10px', height: 'auto', width: '100%', justifyContent: 'flex-start', gap: '8px' }}
                 >
-                  🔑 Cambiar Contraseña
+                  <KeyRound size={15} strokeWidth={1.8} /> Cambiar Contraseña
                 </button>
 
                 <button 
@@ -1680,7 +1613,7 @@ function App() {
                   className="btn glass" 
                   style={{ fontSize: '0.7rem', padding: '10px', height: 'auto', width: '100%', justifyContent: 'flex-start', gap: '8px', background: 'rgba(239,68,68,0.05)', color: 'var(--danger)', border: '1px solid rgba(239,68,68,0.2)' }}
                 >
-                  🗑️ Limpiar Caché Local
+                  <Trash2 size={15} strokeWidth={1.8} /> Limpiar Caché Local
                 </button>
 
                 {user?.role === 'SUPER_ADMIN' && (
@@ -1733,7 +1666,7 @@ function App() {
                     className="btn glass" 
                     style={{ fontSize: '0.7rem', padding: '10px', height: 'auto', width: '100%', justifyContent: 'flex-start', gap: '8px', background: 'rgba(239,68,68,0.1)', color: 'var(--danger)', borderColor: 'rgba(239,68,68,0.3)' }}
                   >
-                    ⚠️ Restaurar Datos de Fábrica
+                    <TriangleAlert size={15} strokeWidth={1.8} /> Restaurar Datos de Fábrica
                   </button>
                 )}
 
@@ -1746,15 +1679,19 @@ function App() {
                   className="btn glass" 
                   style={{ fontSize: '0.7rem', padding: '10px', height: 'auto', width: '100%', justifyContent: 'flex-start', gap: '8px', color: 'var(--danger)', borderColor: 'rgba(239,68,68,0.2)' }}
                 >
-                  🚪 Finalizar Sesión de Agente
+                  <LogOut size={15} strokeWidth={1.8} /> Finalizar Sesión de Agente
                 </button>
               </div>
             </motion.div>
           )}
 
           {/* Badge Grid Mosaico */}
-          <div style={{ marginTop: '2rem', textAlign: 'left' }}>
-            <p style={{ fontSize: '0.65rem', textTransform: 'uppercase', opacity: 0.6, marginBottom: '0.5rem', letterSpacing: '2px', fontWeight: 700, textAlign: 'center' }}>Insignias de Logro</p>
+          <div style={{ marginTop: '2.2rem', textAlign: 'left' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: '0.6rem' }}>
+              <span style={{ flex: 1, height: 1, background: 'linear-gradient(90deg, transparent, var(--line-strong))' }} />
+              <p className="eyebrow" style={{ margin: 0, opacity: 0.85 }}>Insignias de logro</p>
+              <span style={{ flex: 1, height: 1, background: 'linear-gradient(270deg, transparent, var(--line-strong))' }} />
+            </div>
             <BadgeGrid activeBadges={userBadges} />
           </div>
 
@@ -1902,8 +1839,9 @@ function App() {
                 role="status"
                 className="glass"
                 style={{
-                  position: 'fixed', bottom: 'calc(var(--nav-height) + 14px)', left: '50%',
-                  transform: 'translateX(-50%)', width: 'min(420px, 90vw)', zIndex: 4000,
+                  // Centrado sin `transform` (framer-motion lo pisaría; ver NotificationCenter)
+                  position: 'fixed', bottom: 'calc(var(--nav-height) + env(safe-area-inset-bottom, 0px) + 14px)',
+                  left: 0, right: 0, margin: '0 auto', width: 'min(420px, 90vw)', zIndex: 4000,
                   borderRadius: 12, padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 10,
                   border: `1px solid ${localToast.type === 'ERROR' ? 'var(--danger)' : 'var(--success)'}55`,
                   boxShadow: `0 10px 30px rgba(0,0,0,0.55), 0 0 22px -10px ${localToast.type === 'ERROR' ? 'var(--danger)' : 'var(--success)'}`

@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
+import {
+  Crosshair, Rocket, BookOpenCheck, Handshake, BrainCircuit, Magnet, Zap,
+  Infinity as InfinityIcon, ShieldCheck, Building2, ChartColumnIncreasing,
+  GraduationCap, Trophy, BadgeDollarSign, Lock
+} from 'lucide-react';
 
 // Los criterios de las insignias automáticas viven en src/lib/badges.js (lógica
 // pura, sin React, para poder probarla fuera del navegador).
@@ -141,20 +146,51 @@ export const BADGES_INFO = {
 const HEX = 'polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%)';
 const esElite = (b) => b.borderColor === '#FFD700';
 
+// Iconos de línea (lucide) en lugar de emojis: un trazo fino, todos del mismo
+// peso visual y teñidos con la luz de cada insignia. El `icon` emoji de
+// BADGES_INFO se conserva porque lo usan otras pantallas (chips del Admin).
+const ICONOS = {
+  FIRST_BLOOD:          Crosshair,
+  SAAS_STARTER:         Rocket,
+  ACADEMY_LV1:          BookOpenCheck,
+  GOLD_HAMMER:          Handshake,
+  BRILLIANT_MIND:       BrainCircuit,
+  LEAD_HUNTER:          Magnet,
+  PIONEER:              Zap,
+  RECURRING_LORD:       InfinityIcon,
+  VERIFIED_DIST:        ShieldCheck,
+  CORPORATE_CLOSER:     Building2,
+  SAAS_TITAN:           ChartColumnIncreasing,
+  CERTIFIED_MASTER:     GraduationCap,
+  MONTHLY_CHAMP:        Trophy,
+  BASE_SALARY_UNLOCKED: BadgeDollarSign
+};
+
+// Mezcla un color hex con blanco. Los tonos oscuros (cobalto, gris espacial)
+// se perderían como trazo sobre el cristal casi negro; así siempre se leen.
+const aclarar = (hex, t = 0.5) => {
+  const n = parseInt(hex.replace('#', ''), 16);
+  const mezcla = (c) => Math.round(c + (255 - c) * t);
+  return `rgb(${mezcla((n >> 16) & 255)}, ${mezcla((n >> 8) & 255)}, ${mezcla(n & 255)})`;
+};
+
 // Insignia: cristal casi negro con un filo de luz de color y halo alrededor.
 // Nada de degradados metálicos ni brillos falsos: el color solo aparece en el
 // contorno y en el resplandor, que es lo que le da el aire de neón.
 const Insignia = ({ badge, isUnlocked, atenuado, tam = 64 }) => {
   const activa = isUnlocked || atenuado;
   const luz = esElite(badge) ? badge.borderColor : badge.color;
+  const trazo = aclarar(luz, 0.5);
+  const Icono = activa ? (ICONOS[badge.id] || Trophy) : Lock;
 
   return (
     <div style={{ position: 'relative', width: '100%', maxWidth: tam, aspectRatio: '0.88' }}>
-      {/* Resplandor exterior */}
+      {/* Resplandor exterior. Contenido a propósito: antes sobresalía tanto
+          por debajo que el nombre de la insignia quedaba dentro del halo. */}
       {isUnlocked && (
         <div style={{
-          position: 'absolute', inset: '-18%', clipPath: HEX, background: luz,
-          opacity: 0.28, filter: 'blur(7px)'
+          position: 'absolute', inset: '-9%', clipPath: HEX, background: luz,
+          opacity: 0.22, filter: 'blur(6px)'
         }} />
       )}
 
@@ -173,16 +209,37 @@ const Insignia = ({ badge, isUnlocked, atenuado, tam = 64 }) => {
           ? `radial-gradient(120% 85% at 50% 6%, ${luz}2e 0%, ${luz}0f 42%, rgba(8,5,4,0.97) 72%), #080504`
           : 'radial-gradient(120% 85% at 50% 6%, rgba(255,255,255,0.05), #0b0807 70%)',
         display: 'flex', alignItems: 'center', justifyContent: 'center'
-      }}>
-        <span style={{
-          fontSize: `${tam * 0.42}px`, lineHeight: 1,
-          opacity: activa ? 1 : 0.22,
-          filter: activa
-            ? `drop-shadow(0 0 6px ${luz}cc) drop-shadow(0 1px 2px rgba(0,0,0,0.8))`
-            : 'grayscale(100%)'
+      }} />
+
+      {/* Hilo interior: segundo contorno muy tenue, como grabado en el cristal */}
+      {activa && (
+        <div style={{
+          position: 'absolute', inset: Math.max(5, tam * 0.075), clipPath: HEX,
+          background: `${luz}30`
         }}>
-          {activa ? badge.icon : '🔒'}
-        </span>
+          <div style={{
+            position: 'absolute', inset: 1, clipPath: HEX,
+            background: 'radial-gradient(120% 85% at 50% 6%, #0d0907 0%, #070504 80%)'
+          }} />
+        </div>
+      )}
+
+      {/* Icono de línea */}
+      <div style={{
+        position: 'absolute', inset: 0, display: 'flex',
+        alignItems: 'center', justifyContent: 'center'
+      }}>
+        <Icono
+          size={Math.round(tam * (activa ? 0.44 : 0.34))}
+          strokeWidth={tam >= 90 ? 1.25 : 1.5}
+          color={activa ? trazo : 'rgba(255,255,255,0.5)'}
+          style={{
+            opacity: activa ? 1 : 0.28,
+            filter: activa
+              ? `drop-shadow(0 0 5px ${luz}b0) drop-shadow(0 1px 2px rgba(0,0,0,0.85))`
+              : 'none'
+          }}
+        />
       </div>
     </div>
   );
@@ -350,12 +407,15 @@ const BadgeGrid = ({ activeBadges = [], isAdminMode = false, onToggleBadge }) =>
               title={badge.title.replace('\n', ' ')}
               style={{
                 position: 'relative', cursor: 'pointer', width: '100%',
-                display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 7
+                display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12
               }}
             >
               <Insignia badge={badge} isUnlocked={isUnlocked} atenuado={isAdminMode} />
 
+              {/* El nombre va por encima del halo y con aire respecto a la
+                  insignia: antes quedaba pisado por el resplandor. */}
               <p style={{
+                position: 'relative', zIndex: 1,
                 margin: 0, fontSize: '0.46rem', lineHeight: 1.25, textAlign: 'center',
                 whiteSpace: 'pre-line', fontWeight: 600, letterSpacing: '0.8px',
                 textTransform: 'uppercase',
