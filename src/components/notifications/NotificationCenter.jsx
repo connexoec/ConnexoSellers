@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Bell, BellRing, Check, Smartphone, X, BellOff } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { subscribeToNotifications } from '../../lib/realtime';
 import { dataService } from '../../services/dataService';
 import {
   enablePush, disablePush, ensurePushSubscription, isPushActive,
@@ -97,25 +97,17 @@ export default function NotificationCenter({ userId, onNavigate }) {
       setUnread(data.filter(n => !n.read).length);
     });
 
-    const canal = supabase
-      .channel(`notifications:${userId}`)
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
-        (payload) => {
-          const n = payload.new;
-          setItems(prev => [n, ...prev.filter(p => p.id !== n.id)].slice(0, 40));
-          setUnread(u => u + 1);
-          setToast(n);
-          if (toastRef.current) clearTimeout(toastRef.current);
-          toastRef.current = setTimeout(() => setToast(null), 6500);
-        }
-      )
-      .subscribe();
+    const cancelar = subscribeToNotifications((n) => {
+      setItems(prev => [n, ...prev.filter(p => p.id !== n.id)].slice(0, 40));
+      setUnread(u => u + 1);
+      setToast(n);
+      if (toastRef.current) clearTimeout(toastRef.current);
+      toastRef.current = setTimeout(() => setToast(null), 6500);
+    });
 
     return () => {
       vivo = false;
-      supabase.removeChannel(canal);
+      cancelar();
       if (toastRef.current) clearTimeout(toastRef.current);
     };
   }, [userId]);
@@ -197,13 +189,6 @@ export default function NotificationCenter({ userId, onNavigate }) {
         'Este navegador no soporta notificaciones push.\n\n' +
         'En iPhone/iPad: Compartir → "Añadir a pantalla de inicio", abre la app ' +
         'desde ese ícono y activa los avisos ahí (requiere iOS 16.4 o superior).'
-      );
-    } else if (motivo && motivo.includes('does not exist')) {
-      // Solo esto significa de verdad "falta el SQL".
-      alert(
-        'El permiso está bien, pero faltan las tablas de notificaciones.\n' +
-        'Ejecuta supabase/migrations/20260806120000_setup_notifications.sql en Supabase.\n\n' +
-        'Detalle: ' + motivo
       );
     } else if (motivo && motivo.startsWith('db:')) {
       // Cualquier otro error de base: NO mandar a ejecutar SQL a ciegas.

@@ -70,7 +70,6 @@ const PayoutsPanel = ({ seller, mode = 'seller', onClose }) => {
   const sellerId = seller?.id || seller?.uid;
 
   const [rows, setRows] = useState([]);
-  const [missing, setMissing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState('');
@@ -87,7 +86,6 @@ const PayoutsPanel = ({ seller, mode = 'seller', onClose }) => {
     dataService.getPayouts(sellerId).then((res) => {
       if (!vivo) return;
       setRows(res.rows);
-      setMissing(res.missing);
       setLoading(false);
     });
     return () => { vivo = false; };
@@ -255,7 +253,7 @@ const PayoutsPanel = ({ seller, mode = 'seller', onClose }) => {
 
   // ── Vista del vendedor/distribuidor ───────────────────────────────────────
   if (!isAdmin) {
-    if (loading || missing) return null; // sin tabla aún: no se muestra nada
+    if (loading) return null;
     return (
       <div className="card glass" style={{ marginTop: '2rem', textAlign: 'left', padding: '1.25rem' }}>
         <p style={{ fontSize: '0.65rem', textTransform: 'uppercase', opacity: 0.6, margin: '0 0 0.75rem', letterSpacing: '2px', fontWeight: 700, textAlign: 'center' }}>
@@ -292,29 +290,20 @@ const PayoutsPanel = ({ seller, mode = 'seller', onClose }) => {
           <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'white', fontSize: '1.1rem', cursor: 'pointer' }} aria-label="Cerrar">✕</button>
         </div>
 
-        {missing ? (
-          <p style={{ fontSize: '0.75rem', lineHeight: 1.5, color: '#f59e0b' }}>
-            ⚠️ Los pagos aún no están habilitados en la base de datos. Falta ejecutar en Supabase el archivo
-            {' '}<code>20261118000000_ruc_terminos_pagos.sql</code>.
-          </p>
-        ) : (
-          <>
-            <form onSubmit={crear} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px', padding: '10px', background: 'rgba(255,122,26,0.05)', border: '1px solid var(--accent-glow)', borderRadius: '10px' }}>
-              <input type="month" value={form.period} onChange={(e) => setForm({ ...form, period: e.target.value })} required style={{ ...inputStyle, flex: '1 1 130px' }} />
-              <select value={form.concept} onChange={(e) => setForm({ ...form, concept: e.target.value })} style={{ ...inputStyle, flex: '1 1 150px' }}>
-                {Object.entries(CONCEPTOS).map(([k, v]) => (
-                  <option key={k} value={k} style={{ background: 'var(--bg-primary)' }}>{v}</option>
-                ))}
-              </select>
-              <input type="number" min="0" step="0.01" placeholder="Monto $" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} style={{ ...inputStyle, flex: '1 1 90px' }} />
-              <input type="text" maxLength={120} placeholder="Nota (opcional)" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} style={{ ...inputStyle, flex: '2 1 160px' }} />
-              <button type="submit" disabled={busyId === 'nuevo'} className="btn btn-primary" style={{ fontSize: '0.68rem', padding: '8px 14px', height: 'auto', flex: '1 1 100%' }}>
-                + Registrar pago
-              </button>
-            </form>
-            {loading ? <p style={{ fontSize: '0.72rem', opacity: 0.6 }}>Cargando…</p> : lista}
-          </>
-        )}
+        <form onSubmit={crear} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px', padding: '10px', background: 'rgba(255,122,26,0.05)', border: '1px solid var(--accent-glow)', borderRadius: '10px' }}>
+          <input type="month" value={form.period} onChange={(e) => setForm({ ...form, period: e.target.value })} required style={{ ...inputStyle, flex: '1 1 130px' }} />
+          <select value={form.concept} onChange={(e) => setForm({ ...form, concept: e.target.value })} style={{ ...inputStyle, flex: '1 1 150px' }}>
+            {Object.entries(CONCEPTOS).map(([k, v]) => (
+              <option key={k} value={k} style={{ background: 'var(--bg-primary)' }}>{v}</option>
+            ))}
+          </select>
+          <input type="number" min="0" step="0.01" placeholder="Monto $" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} style={{ ...inputStyle, flex: '1 1 90px' }} />
+          <input type="text" maxLength={120} placeholder="Nota (opcional)" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} style={{ ...inputStyle, flex: '2 1 160px' }} />
+          <button type="submit" disabled={busyId === 'nuevo'} className="btn btn-primary" style={{ fontSize: '0.68rem', padding: '8px 14px', height: 'auto', flex: '1 1 100%' }}>
+            + Registrar pago
+          </button>
+        </form>
+        {loading ? <p style={{ fontSize: '0.72rem', opacity: 0.6 }}>Cargando…</p> : lista}
         {mensajeError}
       </div>
     </div>,
