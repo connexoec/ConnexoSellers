@@ -1,4 +1,4 @@
-// ─── Cliente del backend propio de Connexo (reemplaza a Supabase) ────────────
+// ─── Cliente del backend propio de Connexo ───────────────────────────────────
 // Todas las rutas de sellers viven bajo `${VITE_API_URL}/sellers` y exigen el
 // JWT que devuelve el login. El token se guarda en localStorage junto a la
 // sesión (ver lib/storage.js).
@@ -32,7 +32,7 @@ export function setToken(token) {
 /**
  * Error del API. `status` es el código HTTP (0 = sin conexión), para que el
  * código distinga un error de DATOS (409, 404…) de un fallo de RED, igual que
- * antes se distinguía con `error.code` de Supabase.
+ * antes se distinguía con `error.code`.
  */
 export class ApiError extends Error {
   constructor(status, message, body) {

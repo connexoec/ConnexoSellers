@@ -1,4 +1,4 @@
-// ─── Tiempo real (reemplaza a Supabase Realtime) ─────────────────────────────
+// ─── Tiempo real ─────────────────────────────────────────────────────────────
 // El backend emite el evento `notification` en el namespace /sellers a la sala
 // del usuario dueño del token. Equivale a la suscripción `postgres_changes`
 // (INSERT en notifications con filtro user_id) que había antes.

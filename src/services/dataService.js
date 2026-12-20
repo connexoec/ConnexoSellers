@@ -3,7 +3,7 @@ import { DEFAULT_PROFILE_TYPE } from '../constants/customerProfiles';
 import { safeSetItem } from '../lib/storage';
 
 // ─── Capa de datos de Connexo Ventas ─────────────────────────────────────────
-// Antes hablaba directo con Supabase. Ahora llama al backend propio (NestJS),
+// Llama al backend propio (NestJS),
 // que es quien calcula comisiones, métricas y avisos y guarda las claves
 // hasheadas. La interfaz pública (`dataService.*`) no cambia y se conservan los
 // respaldos en localStorage para cuando no hay conexión.
